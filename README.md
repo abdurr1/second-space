@@ -69,8 +69,10 @@ attempt never burns a failed-attempt on the main space, and never shows "wrong P
 - **No failed-attempt penalty** — verification is suppressed *before* the stock method runs.
 - **No `su` grant for SystemUI or the app** — the hook only writes a one-line request file;
   a root daemon does the switch.
-- **Dynamic user id** — Android hands out the next free id (this device's space ended up as
-  user **11**, not 10), so the daemon discovers it and publishes it to the hook. Nothing hardcodes 10.
+- **Recorded user id, never a guess** — Android hands out the next free id (this device's space
+  ended up as user **11**, not 10). The daemon uses only an id it created or one you adopted
+  explicitly with `ssctl adopt <id>`; it never picks "the lowest secondary user" and nothing
+  hardcodes 10.
 - **Boot guard** — a reboot always lands in the main space; Space 2 is only reachable through the
   PIN gate.
 - **Crash-safe daemon** — single-instance pid check that survives reboots, auto-restart loop,
@@ -130,17 +132,17 @@ if you prefer adb.
 
 1. **Install the prerequisites** — KernelSU Next, Zygisk Next, Vector. Reboot and confirm root works
    and Vector shows as active.
-2. **Flash the module** — in KernelSU Next: *Modules → Install from storage →* `secondspace-v1.7.0.zip`
+2. **Flash the module** — in KernelSU Next: *Modules → Install from storage →* `secondspace-v1.8.0.zip`
    (from [`dist/`](dist/) or the Releases page). Reboot.
    On first boot the module creates Space 2 if needed, forces the device into user 0, and starts the
    daemon (it restarts itself if it ever dies).
 3. **Enable the hook** — open Vector, enable **Second Space**, and make sure the scope includes
    **System UI** (`com.android.systemui`). The module declares the scope itself, so it is normally
    pre-ticked. Reboot (or restart System UI) so the hook loads.
-4. **Install the companion app** — `dist/SecondSpace-v1.7.0.apk`, in *both* users:
+4. **Install the companion app** — `dist/SecondSpace-v1.8.0.apk`, in *both* users:
 
    ```bash
-   adb install -r dist/SecondSpace-v1.7.0.apk
+   adb install -r dist/SecondSpace-v1.8.0.apk
    adb shell pm install-existing --user 11 com.secondspace.hook   # id from `ssctl status`
    ```
 
@@ -151,14 +153,24 @@ if you prefer adb.
    * *Main PIN* (optional but needed for the reverse path) — your normal phone PIN.
 
    Save. The line under the buttons then shows `Space: 0 | Space 2 PIN: set | Main PIN: set` and
-   `Router: ready`. **`ready` is the part that matters** — it comes back from the root daemon, which
-   means the config was adopted and mirrored for System UI. *Root daemon not reporting* means the
-   PIN is stored but nothing will route yet (module not installed, or not running).
+   a health line. **`Router: ready` is the only value that means a PIN will route**: the daemon
+   reports each step separately — config saved, main System UI mirror, Space 2 System UI mirror,
+   and hook loaded (the hook writes `secondspace.hook` when it loads). "Mirrors installed, but the
+   hook has not loaded" is a different, actionable problem from "no PIN set"; *root daemon not
+   reporting* means the module is not running.
 6. **Test it** — lock the phone, type the *Space PIN* → you land in Space 2. Lock again, type the
    *Main PIN* → you are back in the main space.
 
-If the second space's user id is not 10, nothing needs editing: the daemon discovers it on boot and
-mirrors it to the hook.
+If you already have a secondary user you want to use as the space (for example after reinstalling the
+module), SecondSpace will **not** take it over silently. It refuses to prepare a user it did not
+create, because clearing that profile's lock credential could ruin somebody's work profile. Opt in
+explicitly:
+
+```bash
+su -c ssctl adopt 11    # only if user 11 really is the space you want
+```
+
+Adoption never changes that user's lock credential and uninstall never deletes it.
 
 ## Usage
 
@@ -182,9 +194,11 @@ mirrors it to the hook.
 All of these need root (`su -c …`) — the daemon does not accept requests from unprivileged callers.
 
 ```bash
-ssctl status        # current user, users, config hash, SystemUI mirror, daemon pid
+ssctl status        # users, recorded space id, mirrors, hook heartbeat, route, daemon pid
 ssctl log 40        # last 40 lines of the daemon log
-ssctl adopt         # force the app's config to be adopted + mirrored
+ssctl init          # create Space 2 (never adopts an existing user)
+ssctl adopt <id>    # opt in to an existing user as the space (credential untouched)
+ssctl adopt-config  # force the app's config to be adopted + mirrored
 ssctl reset-pin     # delete the stored PINs (root copy + both mirrors)
 ssctl enter         # ask the daemon to switch to Space 2
 ssctl enter0        # ask the daemon to switch back to the main space
@@ -192,10 +206,12 @@ ssctl switch 0      # switch immediately (no request file involved)
 ssctl switch <id>   # switch to Space 2; any other id is refused
 ```
 
-Every id `ssctl` uses comes from the same discovery the daemon uses (`owned`, then
-`/data/adb/secondspace/space.id`), so `init`, `switch` and `enter` follow the space even when it is
-not user 10. The daemon itself accepts only two switch requests: `enter0`, and `enter` followed by the
-*exact* id of the space — anything else is logged and ignored.
+Every id `ssctl` uses comes from the same rule as the daemon: `owned` (a user the module created),
+otherwise `/data/adb/secondspace/space.id` (a user you adopted explicitly). There is no discovery
+fallback. The daemon accepts only two switch requests — `enter0`, and `enter` followed by the *exact*
+id of the space — anything else is logged, answered with `state=rejected`, and ignored. Each request
+carries a unique id and the daemon writes `secondspace.ack` next to it (`switching`, `ok`, `failed`,
+`rejected`), so "the file disappeared" is no longer mistaken for "the switch worked".
 
 Logs without root:
 
@@ -209,8 +225,8 @@ adb logcat -s SecondSpace                               # hook
 No Gradle, no network. You need a JDK with `javac` and Android SDK **build-tools** + `android.jar`.
 
 ```bash
-bash tools/build.sh            # -> dist/SecondSpace-v1.7.0.apk (signed + verified)
-python3 tools/zipmod.py        # -> dist/secondspace-v1.7.0.zip (flashable module)
+bash tools/build.sh            # -> dist/SecondSpace-v1.8.0.apk (signed + verified)
+python3 tools/zipmod.py        # -> dist/secondspace-v1.8.0.zip (flashable module)
 ```
 
 `tools/build.sh` finds the SDK in `ANDROID_SDK` / `ANDROID_HOME` / `tools/sdk`, and the JDK in
@@ -262,8 +278,9 @@ have to unlock twice. Read the [security model](#security-model) before relying 
 Yes — the app refuses identical PINs, otherwise routing would be ambiguous.
 
 **Can I have more than one second space?**
-No. The daemon picks the lowest secondary user that is neither 0 nor 150 (Secure Folder) and treats it
-as *the* space.
+No. One user is the space: either the one the module created, or one you adopted explicitly with
+`ssctl adopt <id>`. Other secondary users (work profile, guest, Secure Folder) are ignored, never
+adopted and never deleted.
 
 **Does Secure Folder still work?**
 Yes, user 150 is explicitly excluded everywhere.
@@ -313,11 +330,11 @@ hook/                    LSPosed/Vector module (Java, no Gradle)
   res/, assets/          scope declaration, xposed_init
   signing.properties     signing key location + passwords (git-ignored, not shipped)
 module/                  KernelSU/Magisk module
-  bin/ssd                root daemon: discovery, mirroring, switching
+  bin/ssd                root daemon: recorded space id, mirroring, switching, request acks
   bin/ssctl              root CLI
   service.sh             boot: create space if missing, boot guard, start daemon
   post-fs-data.sh        early boot: data dir hygiene
-  uninstall.sh           remove the space user (only if the module created it)
+  uninstall.sh           remove the space user (only if the module created it) + all its files
   customize.sh           installer
 tools/                   build + packaging + adb diagnostics
 docs/                    architecture, troubleshooting, banner

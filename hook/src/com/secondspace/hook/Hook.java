@@ -50,13 +50,18 @@ public class Hook implements IXposedHookLoadPackage {
 
     /** The main space is always user 0; Space 2's id is whatever the daemon found. */
     private static final int MAIN_USER = 0;
-    private static final int DEFAULT_SPACE_USER = 10;
+    /** No usable id. A guessed user number is never used to route a PIN. */
+    private static final int UNKNOWN_USER = -1;
+    private static final String VERSION = "1.8.0";
 
     private static File cfgFile;
     private static File reqFile;
+    private static File ackFile;
+    private static File hookFile;
     private static File spaceIdFile;
     private static File currentIdFile;
     private static int processUser;
+    private static volatile boolean currentKnown;
     private static volatile long lastRequestMs;
     private static volatile boolean extractFailureLogged;
     private static int attemptsNoted;
@@ -80,8 +85,11 @@ public class Hook implements IXposedHookLoadPackage {
         File dir = new File("/data/user_de/" + userId + "/com.android.systemui");
         cfgFile = new File(dir, "secondspace.cfg");
         reqFile = new File(dir, "secondspace.request");
+        ackFile = new File(dir, "secondspace.ack");
+        hookFile = new File(dir, "secondspace.hook");
         spaceIdFile = new File(dir, "secondspace.space");
         currentIdFile = new File(dir, "secondspace.current");
+        writeHeartbeat(dir);
 
         int hooked = 0;
         StringBuilder names = new StringBuilder();
@@ -130,6 +138,14 @@ public class Hook implements IXposedHookLoadPackage {
             //   Space 2's keyguard  + main PIN    -> come back to the main space
             // Anything else is left to the stock verification, untouched.
             int spaceUser = spaceUserId();
+            if (spaceUser == UNKNOWN_USER) {
+                // The daemon has not published a space id: do NOT fall back to a
+                // guessed user number (it used to be 10). Leave the keyguard alone.
+                if (attemptsNoted++ < 6) {
+                    log("no Space 2 user id published by the daemon; stock verification only");
+                }
+                return;
+            }
             // One UI leaves the *previous* user's keyguard window on screen after a
             // user switch, so the keypad we are hooking does not always belong to
             // the user the system considers current (seen on device: process uid
@@ -137,6 +153,7 @@ public class Hook implements IXposedHookLoadPackage {
             // current user the daemon publishes, not on our own process uid --
             // otherwise a PIN typed in Space 2 gets judged as if in the main space.
             int currentUser = currentUserId();
+            boolean known = currentKnown;
             String command = null;
             if (space && currentUser != spaceUser) {
                 command = "enter" + spaceUser;
@@ -146,7 +163,7 @@ public class Hook implements IXposedHookLoadPackage {
 
             if (attemptsNoted++ < 6) {
                 log("verify on " + param.thisObject.getClass().getSimpleName()
-                        + " current=" + currentUser + " user=" + processUser
+                        + " current=" + currentUser + (known ? "" : "?") + " user=" + processUser
                         + " spaceUser=" + spaceUser
                         + " len=" + (pin == null ? -1 : pin.length())
                         + " space=" + space + " main=" + main
@@ -166,9 +183,11 @@ public class Hook implements IXposedHookLoadPackage {
             // once the request is really on disk. Suppressing verification before
             // that would swallow a correct Second Space PIN without switching
             // users whenever the write failed (no space, read-only dir, ...).
+            String nonce = null;
             if (!duplicate) {
+                nonce = newNonce();
                 try {
-                    writeRequest(command);
+                    writeRequest(command, nonce);
                 } catch (Throwable t) {
                     log("could not queue " + command + ": " + t);
                     toast("Second Space: could not contact the root daemon");
@@ -186,8 +205,8 @@ public class Hook implements IXposedHookLoadPackage {
                         ? "Returning to the main space\u2026"
                         : "Switching to Second Space\u2026");
                 log("PIN accepted in user " + processUser + " -> " + command
-                        + " written, waiting for daemon");
-                confirmDaemon();
+                        + " queued as " + nonce + ", waiting for daemon");
+                confirmDaemon(nonce);
             }
         } catch (Throwable t) {
             log("verify hook error: " + t);
@@ -195,21 +214,31 @@ public class Hook implements IXposedHookLoadPackage {
     }
 
     /**
-     * Which user is Space 2, as written by the root daemon. The id is not
-     * guaranteed to be 10 -- creating a user from Settings hands out the next
-     * free id -- so never hardcode it.
+     * Which user is Space 2, as written by the root daemon, or UNKNOWN_USER.
+     * The id is not guaranteed to be 10 -- creating a user from Settings hands
+     * out the next free id -- and a wrong guess would switch to a stranger's
+     * profile, so an unreadable file means "do not route".
      */
     private static int spaceUserId() {
-        return readUserFile(spaceIdFile, DEFAULT_SPACE_USER);
+        return readUserFile(spaceIdFile, UNKNOWN_USER);
     }
 
     /**
      * The user the system is really switched to, as published by the daemon.
-     * Falls back to our own process user (which is only wrong right after a
-     * switch, while the old keyguard is still the visible one).
+     * When that file is missing we fall back to our own process user, which is
+     * only wrong right after a switch; {@link #currentKnown} records which of
+     * the two happened, so the log says "current=0?" instead of pretending.
      */
     private static int currentUserId() {
-        return readUserFile(currentIdFile, processUser);
+        int id = readUserFile(currentIdFile, UNKNOWN_USER);
+        currentKnown = id != UNKNOWN_USER;
+        return currentKnown ? id : processUser;
+    }
+
+    private static String newNonce() {
+        long t = System.currentTimeMillis();
+        int r = new java.util.Random().nextInt(0x100000);
+        return Long.toString(t, 36) + "-" + Integer.toString(r, 16);
     }
 
     private static int readUserFile(File f, int fallback) {
@@ -233,27 +262,111 @@ public class Hook implements IXposedHookLoadPackage {
         return fallback;
     }
 
-    /** Complain loudly if the request file is still sitting there after 2.5 s. */
-    private void confirmDaemon() {
-        final File req = reqFile;
-        if (req == null) {
+    /**
+     * Follow the daemon's acknowledgement for this request id. "The request file
+     * disappeared" used to count as success, but the user switch could still
+     * fail; the daemon now reports switching / ok / failed / rejected itself.
+     */
+    private void confirmDaemon(final String nonce) {
+        final File ack = ackFile;
+        if (ack == null || nonce == null) {
             return;
         }
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+        final Handler h = new Handler(Looper.getMainLooper());
+        final int[] tries = {0};
+        h.postDelayed(new Runnable() {
             @Override
             public void run() {
-                try {
-                    if (req.exists()) {
-                        log("daemon did NOT consume the request (module not running?)");
-                        toast("Second Space: root daemon is not running");
-                    } else {
-                        log("daemon consumed the request");
-                    }
-                } catch (Throwable ignored) {
-                    // diagnostics only
+                tries[0]++;
+                String state = ackState(ack, nonce);
+                if ("ok".equals(state)) {
+                    log("daemon acknowledged " + nonce + ": switch succeeded");
+                    return;
                 }
+                if ("failed".equals(state)) {
+                    log("daemon acknowledged " + nonce + ": switch FAILED");
+                    toast("Second Space: the user switch failed (see ssctl log)");
+                    return;
+                }
+                if ("rejected".equals(state)) {
+                    log("daemon acknowledged " + nonce + ": rejected");
+                    toast("Second Space: the daemon rejected the switch request");
+                    return;
+                }
+                if (tries[0] >= 16) {
+                    if ("switching".equals(state)) {
+                        log("daemon acknowledged " + nonce + ": still switching");
+                    } else {
+                        log("daemon did NOT acknowledge " + nonce + " (module not running?)");
+                        toast("Second Space: root daemon did not confirm the switch");
+                    }
+                    return;
+                }
+                h.postDelayed(this, 500L);
             }
-        }, 2500L);
+        }, 500L);
+    }
+
+    /** The state the daemon recorded for this nonce, or null when absent. */
+    private static String ackState(File f, String nonce) {
+        try {
+            if (!f.isFile()) {
+                return null;
+            }
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            String id = null;
+            String state = null;
+            try {
+                byte[] buf = new byte[256];
+                int n = in.read(buf);
+                if (n <= 0) {
+                    return null;
+                }
+                for (String line : new String(buf, 0, n, "UTF-8").split("\n")) {
+                    int eq = line.indexOf('=');
+                    if (eq <= 0) {
+                        continue;
+                    }
+                    String k = line.substring(0, eq).trim();
+                    String v = line.substring(eq + 1).trim();
+                    if ("id".equals(k)) {
+                        id = v;
+                    } else if ("state".equals(k)) {
+                        state = v;
+                    }
+                }
+            } finally {
+                in.close();
+            }
+            return nonce.equals(id) ? state : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Tell the daemon (and `ssctl status`) that the hook is really loaded inside
+     * SystemUI. Without this, an existing config file was mistaken for readiness.
+     */
+    private static void writeHeartbeat(File dir) {
+        try {
+            if (dir == null || !dir.isDirectory()) {
+                return;
+            }
+            File f = new File(dir, "secondspace.hook");
+            FileOutputStream fos = new FileOutputStream(f);
+            try {
+                String body = "version=" + VERSION + "\nuser=" + processUser
+                        + "\nat=" + System.currentTimeMillis() + "\n";
+                fos.write(body.getBytes("UTF-8"));
+                fos.getFD().sync();
+            } finally {
+                fos.close();
+            }
+            hookFile = f;
+        } catch (Throwable t) {
+            log("hook heartbeat write failed: " + t);
+        }
     }
 
     private static final String[] PIN_VIEW_FIELDS = {
@@ -355,7 +468,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void writeRequest(String command) throws Exception {
+    private static void writeRequest(String command, String nonce) throws Exception {
         if (reqFile == null) {
             throw new IllegalStateException("no request path");
         }
@@ -366,7 +479,7 @@ public class Hook implements IXposedHookLoadPackage {
         File tmp = new File(dir, "secondspace.request.tmp");
         FileOutputStream fos = new FileOutputStream(tmp);
         try {
-            fos.write(command.getBytes("UTF-8"));
+            fos.write((command + " " + nonce).getBytes("UTF-8"));
             fos.getFD().sync();
         } finally {
             fos.close();

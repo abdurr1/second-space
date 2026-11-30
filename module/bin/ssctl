@@ -1,14 +1,16 @@
 #!/system/bin/sh
 # ssctl - Second Space control CLI (run as root: su -c ssctl ...)
 #
-#   status              show user state, config state, daemon state
-#   init                create Space 2 if missing and prepare it
+#   status              show user state, config state and component health
+#   init                create Space 2 (never adopts an existing user)
+#   adopt <id>          explicitly make an existing user the Second Space user
 #   switch <id>         switch space now (id is 0 or the Space 2 user id)
 #   enter               ask the daemon to switch to Space 2
 #   enter0              ask the daemon to switch to the main space
 #   reset-pin           delete the Space 2 PIN everywhere (root config + mirrors)
 #   log [lines]         show daemon log
-#   adopt               force config adoption/mirroring
+#   adopt-config        force config adoption/mirroring (legacy spelling: adopt
+#                       with no id)
 
 CONF=/data/adb/secondspace
 LOG="$CONF/ssd.log"
@@ -19,25 +21,35 @@ CLEARED_AT="$CONF/cleared-at"
 SYS0_DIR=/data/user_de/0/com.android.systemui
 SYS0_CFG="$SYS0_DIR/secondspace.cfg"
 SYS0_REQ="$SYS0_DIR/secondspace.request"
+ACK_NAME=secondspace.ack
 APP0_DIRS="/data/user_de/0/com.secondspace.hook /data/user/0/com.secondspace.hook"
 
 say() { echo "$1"; }
+# For messages printed inside a function whose stdout is captured (`id=$(...)`):
+# without this the refusal explanation is assigned to a variable and the user
+# sees nothing but "init failed".
+says() { echo "$1" >&2; }
 
+# Same rule as the daemon: only an id this module recorded, never a guess.
 space_id() {
-  if [ -f "$OWNED_FILE" ]; then
-    owned=$(cat "$OWNED_FILE" 2>/dev/null | tr -cd '0-9')
-    if [ -n "$owned" ] && pm list users 2>/dev/null | grep -q "UserInfo{$owned:"; then
-      echo "$owned"; return 0
-    fi
-  fi
-  if [ -f "$SPACE_ID_FILE" ]; then
-    cached=$(cat "$SPACE_ID_FILE" 2>/dev/null | tr -cd '0-9')
-    if [ -n "$cached" ] && pm list users 2>/dev/null | grep -q "UserInfo{$cached:"; then
-      echo "$cached"; return 0
-    fi
-  fi
+  for f in "$OWNED_FILE" "$SPACE_ID_FILE"; do
+    [ -f "$f" ] || continue
+    id=$(cat "$f" 2>/dev/null | tr -cd '0-9')
+    [ -n "$id" ] || continue
+    pm list users 2>/dev/null | grep -q "UserInfo{$id:" && { echo "$id"; return 0; }
+  done
+  return 1
+}
+
+owned_id() {
+  [ -f "$OWNED_FILE" ] || return 1
+  cat "$OWNED_FILE" 2>/dev/null | tr -cd '0-9'
+}
+
+# Any secondary user that exists but is not recorded as ours.
+other_secondary() {
   pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p' \
-    | grep -v -x -e 0 -e 150 | sort -n | head -1
+    | grep -v -x -e 0 -e 150 -e "$(owned_id 2>/dev/null)" | head -1
 }
 
 cfg_hash() {
@@ -47,18 +59,43 @@ cfg_hash() {
 
 daemon_ready() {
   pid=$(cat "$CONF/ssd.pid" 2>/dev/null)
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
+     && tr -d '\0' < "/proc/$pid/cmdline" 2>/dev/null | grep -q '/ssd'; then
     say "running (pid $pid)"
   else
     say "not running"
   fi
 }
 
-# Ask the daemon through a path it actually polls (SystemUI's own data dir).
+state_line() {
+  for d in $APP0_DIRS; do
+    f="$d/secondspace.state"
+    [ -f "$f" ] || continue
+    sed -n "s/^$1=//p" "$f" | head -1
+    return 0
+  done
+  echo "unknown"
+}
+
+# Ask the daemon through a path it actually polls (SystemUI's own data dir),
+# then show what the daemon acknowledged.
 send_request() {
   mkdir -p "$SYS0_DIR" 2>/dev/null
-  echo "$1" > "$SYS0_REQ" 2>/dev/null || return 1
-  say "request sent: $1"
+  nonce="$(date +%s)-$$"
+  echo "$1 $nonce" > "$SYS0_REQ" 2>/dev/null || return 1
+  say "request sent: $1 (id $nonce)"
+  i=0
+  while [ "$i" -lt 5 ]; do
+    sleep 1
+    i=$((i + 1))
+    [ -f "$SYS0_DIR/$ACK_NAME" ] || continue
+    if grep -q -x "id=$nonce" "$SYS0_DIR/$ACK_NAME" 2>/dev/null; then
+      say "daemon: $(sed -n 's/^state=//p' "$SYS0_DIR/$ACK_NAME" | head -1)"
+      return 0
+    fi
+  done
+  say "daemon: no acknowledgement (check 'ssctl log')"
+  return 1
 }
 
 set_owned() {
@@ -66,38 +103,66 @@ set_owned() {
   chmod 0600 "$OWNED_FILE" 2>/dev/null
 }
 
+record_space() {
+  echo "$1" > "$SPACE_ID_FILE" 2>/dev/null
+  chmod 0600 "$SPACE_ID_FILE" 2>/dev/null
+}
+
 ensure_user() {
   id=$(space_id)
   if [ -n "$id" ]; then
-    say "Space 2 is user $id"
-    [ -f "$OWNED_FILE" ] || say "note: that user was not created by the module;"
-    [ -f "$OWNED_FILE" ] || say "      uninstall will leave it in place."
+    says "Space 2 is user $id"
+    if [ "$(owned_id 2>/dev/null)" = "$id" ]; then
+      says "that user was created by the module (uninstall will remove it)"
+    else
+      says "that user was adopted explicitly (uninstall will leave it in place)"
+    fi
     echo "$id"
     return 0
   fi
-  say "creating Space 2..."
+
+  existing=$(other_secondary)
+  if [ -n "$existing" ]; then
+    says "Android already has secondary user $existing."
+    says "SecondSpace will NOT adopt it automatically: it may be your work"
+    says "profile, a guest account or a private space, and preparing it would"
+    says "change that user's lock credential."
+    says ""
+    says "If it really is the space you want to use, confirm explicitly with:"
+    says "  su -c ssctl adopt $existing"
+    return 1
+  fi
+
+  says "creating Space 2..."
   out=$(pm create-user --uid 10 SecondSpace 2>&1) || out=$(pm create-user SecondSpace 2>&1)
-  echo "$out"
+  echo "$out" >&2
   id=$(echo "$out" | sed -n "s/.*'\([0-9][0-9]*\)'.*/\1/p" | head -1)
   if [ -z "$id" ]; then
-    id=$(space_id)
+    id=$(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p' \
+      | grep -v -x -e 0 -e 150 | head -1)
   fi
   if [ -n "$id" ]; then
-    echo "$id" > "$SPACE_ID_FILE"; chmod 0600 "$SPACE_ID_FILE"
+    record_space "$id"
     set_owned "$id"
-    say "created Space 2 as user $id (marked as owned by the module)"
+    says "created Space 2 as user $id (marked as owned by the module)"
     echo "$id"
     return 0
   fi
-  say "could not create the user"
+  says "could not create the user"
   return 1
 }
 
+# Space 2 relies on the lock-screen router as its gate, so a user this module
+# created is intentionally credential-free. A user that already existed is left
+# exactly as it is: clearing its credential is not ours to do.
 prepare_space2() {
-  # Space 2 relies on the lock-screen router as its gate, so the user itself is
-  # intentionally credential-free: switching lands straight on its launcher.
   id="$1"
   [ -n "$id" ] || return 1
+  if [ "$(owned_id 2>/dev/null)" != "$id" ]; then
+    say "user $id was not created by SecondSpace: its lock credential is untouched."
+    say "(SecondSpace only clears a credential on a user it created itself.)"
+    return 0
+  fi
   cur=$(am get-current-user 2>/dev/null)
   if [ "$cur" != "$id" ]; then
     say "switching to user $id to inspect its credential"
@@ -106,7 +171,7 @@ prepare_space2() {
   fi
   if [ "$(am get-current-user 2>/dev/null)" = "$id" ]; then
     if [ "$(locksettings get-disabled 2>/dev/null)" != "true" ]; then
-      say "clearing any credential on Space 2 (old credential required)"
+      say "clearing any credential on the module-created Space 2"
       locksettings clear 2>&1 | head -2
       locksettings set-disabled true 2>&1 | head -1
     fi
@@ -126,10 +191,12 @@ clear_pin() {
   chmod 0600 "$CLEARED_AT" 2>/dev/null
   # Stop the daemon re-adopting a leftover app copy: it ignores any config older
   # than this timestamp.
-  rm -f "$HOOK_CFG" "$SYS0_CFG" "$SYS0_DIR/secondspace.space"
+  rm -f "$HOOK_CFG" "$SYS0_CFG" "$SYS0_DIR/secondspace.space" \
+        "$SYS0_DIR/secondspace.hook"
   if [ -n "$id" ]; then
     rm -f "/data/user_de/$id/com.android.systemui/secondspace.cfg" \
-          "/data/user_de/$id/com.android.systemui/secondspace.space"
+          "/data/user_de/$id/com.android.systemui/secondspace.space" \
+          "/data/user_de/$id/com.android.systemui/secondspace.hook"
   fi
   for d in $APP0_DIRS; do
     rm -f "$d/secondspace.cfg" 2>/dev/null
@@ -142,17 +209,53 @@ clear_pin() {
   say "Set a new one in the app."
 }
 
+adopt_user() {
+  want="$1"
+  case "$want" in
+    ''|*[!0-9]*) say "usage: ssctl adopt <user id>"; return 1 ;;
+  esac
+  if [ "$want" = "0" ] || [ "$want" = "150" ]; then
+    say "refusing to adopt user $want"
+    return 1
+  fi
+  if ! pm list users 2>/dev/null | grep -q "UserInfo{$want:"; then
+    say "no such Android user: $want"
+    return 1
+  fi
+  if [ "$(am get-current-user 2>/dev/null)" = "$want" ]; then
+    say "switch to the main user before adopting (the daemon must read user 0's app)"
+    return 1
+  fi
+  record_space "$want"
+  say "adopted existing user $want as Space 2 (explicit)."
+  say "its lock credential was NOT changed, and uninstall will not delete it."
+  say "Set the Space 2 PIN in the app to start routing."
+}
+
 case "$1" in
   status)
     id=$(space_id)
     say "current user : $(am get-current-user 2>/dev/null)"
     say "users        :"; pm list users 2>/dev/null | tr -d '\t'
-    say "space 2 id   : ${id:-none} $( [ -n "$id" ] && [ -f "$OWNED_FILE" ] && say '(created by the module)' )"
+    if [ -n "$id" ]; then
+      if [ "$(owned_id 2>/dev/null)" = "$id" ]; then
+        say "space 2 id   : $id (created by the module)"
+      else
+        say "space 2 id   : $id (adopted explicitly)"
+      fi
+    else
+      say "space 2 id   : none (run 'ssctl init' to create one)"
+    fi
     say "config       : $(cfg_hash)"
     say "systemui cfg : $( [ -f "$SYS0_CFG" ] && say present || say missing )"
     if [ -n "$id" ]; then
       say "space cfg    : $( [ -f "/data/user_de/$id/com.android.systemui/secondspace.cfg" ] && say present || say missing )"
+      say "hook loaded  : $( [ -f "/data/user_de/$id/com.android.systemui/secondspace.hook" ] \
+          && say yes || { [ -f "$SYS0_DIR/secondspace.hook" ] && say yes || say no; } )"
+    else
+      say "hook loaded  : $( [ -f "$SYS0_DIR/secondspace.hook" ] && say yes || say no )"
     fi
+    say "router       : $(state_line route)"
     say "daemon       : $(daemon_ready)"
     ;;
   init)
@@ -161,11 +264,29 @@ case "$1" in
     prepare_space2 "$id"
     say "done. Set the Space 2 PIN from the Second Space app."
     ;;
+  adopt)
+    if [ -n "$2" ]; then
+      adopt_user "$2"
+    else
+      # Legacy spelling: `ssctl adopt` used to mean "adopt the app config".
+      for d in $APP0_DIRS; do
+        f="$d/secondspace.cfg"
+        [ -f "$f" ] || continue
+        if [ -z "$src" ] || [ "$f" -nt "$src" ]; then src="$f"; fi
+      done
+      if [ -n "${src:-}" ]; then
+        cp -f "$src" "$HOOK_CFG" && chmod 0600 "$HOOK_CFG"
+        say "config adopted from $src: $(cfg_hash)"
+      else
+        say "no app config to adopt; to adopt a user run: ssctl adopt <id>"
+      fi
+    fi
+    ;;
   switch)
     id=$(space_id)
     case "$2" in
       0) am switch-user 0 && say "switched to 0" ;;
-      '') say "usage: ssctl switch <0|$id>" ;;
+      '') say "usage: ssctl switch <0|${id:-id}>" ;;
       *)
         if [ -n "$id" ] && [ "$2" = "$id" ]; then
           am switch-user "$id" && say "switched to $id"
@@ -178,7 +299,7 @@ case "$1" in
     ;;
   enter)
     id=$(space_id)
-    [ -n "$id" ] || { say "no Space 2 user found"; exit 1; }
+    [ -n "$id" ] || { say "no Space 2 user configured (ssctl init / ssctl adopt <id>)"; exit 1; }
     send_request "enter$id"
     ;;
   enter0)
@@ -187,25 +308,11 @@ case "$1" in
   reset-pin)
     clear_pin
     ;;
-  adopt)
-    src=""
-    for d in $APP0_DIRS; do
-      f="$d/secondspace.cfg"
-      [ -f "$f" ] || continue
-      if [ -z "$src" ] || [ "$f" -nt "$src" ]; then src="$f"; fi
-    done
-    if [ -n "$src" ]; then
-      cp -f "$src" "$HOOK_CFG" && chmod 0600 "$HOOK_CFG"
-      say "config adopted from $src: $(cfg_hash)"
-    else
-      say "no app config to adopt"
-    fi
-    ;;
   log)
     n=${2:-40}
     tail -n "$n" "$LOG" 2>/dev/null
     ;;
   *)
-    sed -n '2,14p' "$0"
+    sed -n '2,19p' "$0"
     ;;
 esac

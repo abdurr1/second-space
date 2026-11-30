@@ -54,25 +54,44 @@ jobs:
           grep -q '^versionCode=' module/module.prop
           echo "module layout ok"
 
-      - name: No hardcoded space user id in the daemon
+      - name: Space id is recorded, never guessed
         run: |
-          # The daemon must discover the space's id; only the historical default may appear.
+          set -e
           if grep -n 'switch-user 10' module/bin/ssd; then
             echo "daemon must not switch to a hardcoded user 10" >&2
             exit 1
           fi
-          # A switch request may only name user 0 or the discovered space.
+          # No "lowest secondary user" discovery in the daemon or the CLI: an
+          # existing profile must never be adopted (or prepared) automatically.
+          if grep -n 'sort -n | head -1' module/bin/ssd module/bin/ssctl; then
+            echo "the space id must not be guessed from pm list users" >&2
+            exit 1
+          fi
+          grep -q 'space_id()' module/bin/ssd
+          grep -q 'space.id' module/bin/ssctl
+          # A switch request may only name user 0 or the recorded space.
           grep -q 'rejected request' module/bin/ssd
+          grep -q 'ack_write' module/bin/ssd
+          # The hook must fail safe instead of defaulting to a guessed user id.
+          if grep -rn 'DEFAULT_SPACE_USER' hook/src; then
+            echo "the hook must not fall back to a guessed user id" >&2
+            exit 1
+          fi
+          grep -q 'UNKNOWN_USER' hook/src/com/secondspace/hook/Hook.java
           echo "ok"
 
       - name: Never delete a user the module did not create
         run: |
+          set -e
           # uninstall.sh must gate deletion on the ownership marker, never on discovery.
           grep -q 'owned' module/uninstall.sh
           if grep -q 'sort -n | head -1' module/uninstall.sh; then
             echo "uninstall must not guess which user is the space" >&2
             exit 1
           fi
+          # A stale pid file must not be trusted blindly.
+          grep -Fq '/proc/$pid/cmdline' module/uninstall.sh
+          grep -q 'secondspace.ack' module/uninstall.sh
           echo "ok"
 
       - name: Build module zip

@@ -14,6 +14,10 @@
 module/bin/* text eol=lf
 tools/ssd    text eol=lf
 
+# Built release binaries stay in the repository, but not in the sanitized
+# source archive produced by `git archive` (dist/secondspace-vX-source.zip).
+dist/     export-ignore
+
 *.jks     binary
 *.apk     binary
 *.zip     binary

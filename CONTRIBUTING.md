@@ -8,8 +8,11 @@ contributions are reports from **other One UI versions** and fixes to the hook's
 - **No Gradle, no network at build time.** The APK is built with `javac + d8 + aapt2 + zipalign +
   apksigner` from `tools/build.sh`. Keep it that way; it is why the project builds on a phone-adjacent
   Windows box with only a JDK and build-tools.
-- **Never hardcode a user id.** Android assigns the next free id; the daemon discovers it and the hook
-  reads it from `secondspace.space`. Anything that assumes `10` is a bug.
+- **Never hardcode or guess a user id.** Android assigns the next free id. The daemon uses `owned`,
+  then `space.id` (explicit `ssctl adopt`), and the hook reads `secondspace.space` with no default —
+  an unknown id must fall back to stock verification. Anything that assumes `10` is a bug.
+- **Never touch a user the module did not create.** No credential clearing, no adoption and no
+  deletion without an explicit `ssctl adopt <id>`.
 - **Never delete a user you did not create.** `/data/adb/secondspace/owned` is written only when the
   module creates the space, and `uninstall.sh` deletes a user only when it matches that marker.
 - **PINs never go to the daemon.** The app receives both PINs during setup and hashes them in memory;
@@ -44,7 +47,7 @@ Before opening a PR:
 ## Testing on device
 
 ```bash
-adb install -r dist/SecondSpace-v1.7.0.apk
+adb install -r dist/SecondSpace-v1.8.0.apk
 adb shell pm install-existing --user 11 com.secondspace.hook
 adb shell tail -f /data/local/tmp/secondspace-ssd.log
 adb logcat -s SecondSpace

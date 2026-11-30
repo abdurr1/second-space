@@ -1,8 +1,72 @@
 # Changelog
 
 All notable changes to this project. The module (`module/module.prop`) and the APK (`AndroidManifest`
-`versionName`) now share one release number, so a release pairs unambiguously: **v1.7.0** is
-`secondspace-v1.7.0.zip` + `SecondSpace-v1.7.0.apk`.
+`versionName`) now share one release number, so a release pairs unambiguously: **v1.8.0** is
+`secondspace-v1.8.0.zip` + `SecondSpace-v1.8.0.apk`.
+
+## [1.8.0] — 2026-11-30
+
+**Safety and honesty release.** No new features: it removes automatic adoption of unrelated Android
+profiles, makes the in-app return button actually reach the daemon, replaces a guessed user id with a
+safe failure, and makes "ready" mean something.
+
+### Fixed
+- **An existing profile could be adopted and stripped of its credential.** When no ownership marker or
+  cached id existed, the daemon picked the lowest secondary user (anything but 0/150) and `ssctl init`
+  then ran `locksettings clear` / `set-disabled true` on it. There is no discovery fallback any more:
+  the space id comes only from `owned` (module-created) or `space.id`, which is written solely by the
+  new explicit `ssctl adopt <id>`. `prepare_space2()` clears a credential only when `owned` matches the
+  id, and `service.sh` / `ssctl init` refuse to touch an existing unrecorded user (they print the
+  opt-in command instead).
+- **"Return to main space" wrote a request nobody read.** Inside Space 2 the app's `getDataDir()` is
+  Space 2's app dir, but the daemon polled only the main user's app dirs and the two SystemUI dirs. It
+  now polls the space's app dirs too (and publishes `secondspace.state` there), so the button works and
+  shows the real result.
+- **The hook fell back to user 10.** With no readable `secondspace.space`, `DEFAULT_SPACE_USER = 10`
+  could switch to an unrelated profile. An unknown id now means "do not route": the hook logs it and
+  lets stock verification run. The "current user" fallback to the process uid is marked as unknown in
+  the log (`current=N?`) instead of being presented as fact.
+- **"Router: ready" could mean only "a file exists".** `secondspace.state` now reports `cfg`, `sys0`
+  (main mirror really matches and is owned by SystemUI's uid), `sysspace`, `hook` (heartbeat written by
+  the hook when it loads) and a derived `route` (`ready` / `off` / `no-space` / `no-mirror` /
+  `no-hook`). The app shows the components and only calls it ready when routing is actually up.
+- **Consumed ≠ switched.** Requests now carry a unique id and the daemon writes `secondspace.ack`
+  (`switching` → `ok` / `failed`, or `rejected`); the hook and the app report that instead of treating
+  a vanished request file as success.
+
+### Found by emulator testing (Android 16 / API 36)
+Running the real daemon against a real `pm`/`am` on an x86_64 emulator (not a Samsung keyguard, so the
+hook itself was simulated) exposed four more defects, all fixed here:
+- **Status text sat under the status bar.** With targetSdk 36 the window is edge-to-edge, so the title
+  and the first status line were drawn underneath the status bar (white clock on a light background).
+  The screen now pads itself by the system-bar insets and asks for dark status/navigation icons.
+- **A successful save could be reported as "not applied yet".** The daemon republished
+  `secondspace.state` only every 2 s while the app read it once after 1.5 s. The daemon now publishes
+  immediately whenever it adopts or mirrors a config, and the app polls for up to 3 s instead of
+  reading once.
+- **The uninstaller ignored an adopted space's id when cleaning files,** leaving
+  `secondspace.current` behind in that user's SystemUI dir. File cleanup now uses `space.id` too
+  (user deletion remains gated on `owned`).
+- **`pm remove-user` was assumed to succeed.** Removal is now: switch away if needed, `am stop-user`,
+  two attempts with verification against `pm list users`, and an honest message with the id and
+  manual instructions if Android refuses.
+- Also: `ssctl init`'s refusal explanation was swallowed by `id=$(ensure_user)` (messages now go to
+  stderr), and `mirror_one` logged the wrong filename because `mirror_current` overwrote its `dst`
+  variable.
+
+### Changed
+- `ssctl adopt <id>` is the explicit way to make an existing user the space; `ssctl adopt` with no id
+  still means "adopt the app config" (new spelling: `ssctl adopt-config`). `ssctl status` now shows the
+  hook heartbeat and the router state.
+- Uninstall removes every SecondSpace file in both users (mirrors, `secondspace.space/current/request/
+  ack/hook`, the app's own copies) while still deleting the user only when the module created it, and it
+  verifies `/proc/<pid>/cmdline` before killing the daemon.
+- The setup screen states plainly that it only compares the two main-PIN entries and stores a hash — it
+  cannot verify the PIN against Android's credential.
+- **Upgrading:** a working v1.7 install already has `/data/adb/secondspace/space.id` and keeps
+  routing. If you upgrade from v1.6 (which re-discovered the user on every boot) the daemon now finds
+  no recorded id and stays off until you run `su -c ssctl adopt <id>` once.
+- Module `v1.8.0`/code 9, APK `1.8.0`/code 3.
 
 ## [1.7.0] — 2026-11-30
 

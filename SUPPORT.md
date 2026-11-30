@@ -4,8 +4,8 @@ Before opening an issue, please read these in order — most problems are one of
 
 1. **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** — each failure mode next to the exact log
    line it produces.
-2. **`ssctl status` and `ssctl log 60`** as root: current user, discovered space id, whether a config
-   exists, both mirrors, daemon pid.
+2. **`ssctl status` and `ssctl log 60`** as root: current user, recorded space id, whether a config
+   exists, both mirrors, hook heartbeat, router state, daemon pid.
 3. **`adb logcat -s SecondSpace`** — the hook's own view: `keyguard ready … hooked=N cfg=true`, then
    one `verify …` line per PIN attempt.
 

@@ -1,6 +1,6 @@
 id=secondspace
 name=Second Space (PIN-routed second user)
-version=v1.7.0
-versionCode=8
+version=v1.8.0
+versionCode=9
 author=buffy
 description=MIUI-style Second Space for One UI: a real second Android user that you reach by typing its own PIN on the main lock screen. Needs the companion LSPosed SystemUI hook + KernelSU root.

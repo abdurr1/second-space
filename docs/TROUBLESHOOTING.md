@@ -4,7 +4,7 @@ Start with the two logs. Neither needs root.
 
 ```bash
 adb logcat -d -s SecondSpace                        # hook: what it saw and decided
-adb shell tail -40 /data/local/tmp/secondspace-ssd.log   # daemon: discovery, mirroring, switches
+adb shell tail -40 /data/local/tmp/secondspace-ssd.log   # daemon: mirroring, switches, acks
 ```
 
 A healthy forward unlock looks like this:
@@ -12,12 +12,12 @@ A healthy forward unlock looks like this:
 ```
 SecondSpace: keyguard ready user=0 hooked=6 KeyguardSecPinBasedInputViewController … cfg=true
 SecondSpace: verify on KeyguardSecPinBasedInputViewController current=0 user=0 spaceUser=11 len=6 space=true main=false -> enter11
-SecondSpace: PIN accepted in user 0 -> enter11 written, waiting for daemon
-SecondSpace: daemon consumed the request
+SecondSpace: PIN accepted in user 0 -> enter11 queued as m9x1k-3f2a, waiting for daemon
+SecondSpace: daemon acknowledged m9x1k-3f2a: switch succeeded
 ```
 
 ```
-ssd: space user discovered: 11
+ssd: space 2 is user 11
 ssd: config mirrored to /data/user_de/0/com.android.systemui/secondspace.cfg owner=10053:10053 mode=600 space=11 current=0
 ssd: switch 0 -> 11 (try 1)
 ssd: switch 11: ok after 4s
@@ -43,8 +43,8 @@ ssd: switch 0: ok after 3s
    - **`hooked=0`** → none of the keyguard classes matched. This firmware renamed them; see
      `CONTROLLERS` in `hook/src/com/secondspace/hook/Hook.java`. A One UI update can do this. Stock
      behaviour is preserved (no bootloop), so this is "feature missing", not "phone broken".
-   - **`cfg=false`** → the mirrored config is missing. Root: `ssctl adopt`, then check the daemon log
-     for `config mirrored to …`.
+   - **`cfg=false`** → the mirrored config is missing. Root: `ssctl adopt-config`, then check the
+     daemon log for `config mirrored to …`, and `ssctl status` for `router` / `hook loaded`.
 
 2. `adb logcat -d -s SecondSpace | grep "config unusable"` — the file exists but `open()` failed. This
    is the ownership/SELinux class of bug: the mirror must be owned by the SystemUI **data directory's**
@@ -104,13 +104,23 @@ is what you think it is.
 
 ## Space 2's user id changed (it is not 10)
 
-Expected after a wipe and re-create: Settings/Android hand out the next free id. Nothing needs editing.
-The daemon discovers it (`space user discovered: N`), caches it in `/data/adb/secondspace/space.id`,
-and mirrors `secondspace.space`. The hook sends `enter<N>`.
+Expected after a wipe and re-create: Settings/Android hand out the next free id. Nothing needs editing
+as long as the module created the user — `service.sh` records it in `owned` and `space.id` when it runs
+`pm create-user`, and the hook reads the mirrored `secondspace.space`. The hook has **no default id**:
+if that file is missing it logs `no Space 2 user id published by the daemon` and leaves stock
+verification alone.
 
-If `space.id` is wrong (e.g. you created another secondary user), delete
-`/data/adb/secondspace/space.id` and reboot, or `pm remove-user` the extra user. Secure Folder (150) is
-always ignored.
+If a secondary user already exists (for example after reinstalling the module) SecondSpace deliberately
+does **not** adopt it, because preparing it used to clear that profile's lock credential. Confirm
+explicitly:
+
+```bash
+su -c ssctl status
+su -c ssctl adopt 11    # only the user you actually want as the space
+```
+
+`ssctl adopt` refuses 0 and 150 and never changes the adopted user's credential. If `space.id` is
+wrong, run `ssctl adopt <right id>` again. Secure Folder (150) is always ignored.
 
 ## Module install fails in KernelSU Next
 

@@ -7,7 +7,7 @@ How the pieces fit, why they are shaped this way, and which approaches failed on
 | Process | Runs as | Job |
 | --- | --- | --- |
 | SystemUI + hook | `com.android.systemui` (its own uid, e.g. `10053` / `1010053`) | Read the PIN from the keypad, verify it, decide the destination, write a one-line request |
-| `ssd` (daemon) | root, started by `service.sh` | Discover the space user, adopt/mirror the config, consume requests, `am switch-user` |
+| `ssd` (daemon) | root, started by `service.sh` | Mirror the config, consume and acknowledge requests, `am switch-user` |
 | Companion app | normal app, one instance per user | Write the PBKDF2 config, send `enter0` from inside Space 2 |
 
 The point of the split: **SystemUI is never given root, and the daemon never sees a PIN.**
@@ -18,7 +18,7 @@ The point of the split: **SystemUI is never given root, and the daemon never see
 /data/adb/secondspace/                 0700, root
   ssd.log                              daemon log
   ssd.pid                              single-instance pid (trusted only if /proc/<pid>/cmdline matches)
-  space.id                             cached discovered space user id
+  space.id                             space user id the owner adopted explicitly (never auto-filled)
   owned                                id of a user THIS module created; the only id uninstall may delete
   cleared-at                           timestamp of the last PIN deletion (older app copies are ignored)
   hook.cfg                             canonical config, copied from the main user's app
@@ -27,13 +27,16 @@ The point of the split: **SystemUI is never given root, and the daemon never see
   secondspace.cfg                      mirrored config, owner = dir owner, 0600, relabelled
   secondspace.space                    mirrored space user id
   secondspace.current                  mirrored *current* user id (refreshed every ~2 s)
-  secondspace.request                  one-line command: enter0 | enter<spaceId> | clearpin | reload
+  secondspace.request                  one-line command: <enter0|enter<id>|clearpin|reload> <request id>
+  secondspace.ack                      daemon's answer for that id: switching | ok | failed | rejected
+  secondspace.hook                     hook heartbeat, written by SystemUI when the hook loads
 
-/data/user_de/<spaceId>/com.android.systemui/    same four files, for Space 2's SystemUI
+/data/user_de/<spaceId>/com.android.systemui/    same files, for Space 2's SystemUI
 
-/data/user/0|de/0/com.secondspace.hook/          the app's own files (secondspace.cfg, .request)
-  secondspace.state                    daemon-published status: cfg / space / current / daemon
-/data/user/<spaceId>|de/<spaceId>/com.secondspace.hook/   same, inside Space 2
+/data/user/0|de/0/com.secondspace.hook/          the app's own files (secondspace.cfg, .request, .ack)
+  secondspace.state                    daemon-published status: cfg / sys0 / sysspace / hook / route /
+                                       space / current / daemon
+/data/user/<spaceId>|de/<spaceId>/com.secondspace.hook/   same, inside Space 2 (polled for enter0)
 ```
 
 `getDataDir()` is CE storage for a normal app but DE storage for a direct-boot-aware one, so the daemon
@@ -46,8 +49,15 @@ overwrite each other. Between the CE and DE copies the newest wins, and copies o
 written only, never read back.
 
 The `secondspace.state` file is what lets the app tell the truth: it is written into the app's own data
-dir with the directory's owner and mode (the same trick as the SystemUI mirror), so the app can show
-`Router: ready` instead of assuming success.
+dir with the directory's owner and mode (the same trick as the SystemUI mirror). It reports each step
+separately — `cfg`, `sys0` (main mirror), `sysspace` (space mirror), `hook` (heartbeat present), and a
+single derived `route` value (`ready` / `off` / `no-space` / `no-mirror` / `no-hook`). Only
+`route=ready` means a PIN typed now will route; a config file existing was never enough.
+
+Every request is written as `<command> <id>`, and the daemon answers in `secondspace.ack` next to it
+with `switching`, then `ok` or `failed` after the switch attempt really finished (or `rejected` for a
+command it refuses). The hook and the app poll that acknowledgement, so "the request file disappeared"
+is no longer treated as success.
 
 ## 3. Config format
 
@@ -136,17 +146,26 @@ none remain before logging `clear pin: done`.
 `pm create-user --uid 10` is not honoured forever: Android hands out the next free id. After a reset
 this device's space came back as **user 11**, which broke every path that assumed 10.
 
-Discovery (`space_id()`):
+Resolution (`space_id()`) — **no discovery fallback**:
 
-1. Use `/data/adb/secondspace/owned` if that user still exists — this is a user the module created.
-2. Otherwise use the cached `/data/adb/secondspace/space.id` if that user still exists.
-3. Otherwise pick the lowest user from `pm list users` that is neither `0` (main) nor `150`
-   (Secure Folder), and cache it (marked as *adopted*, not owned).
+1. Use `/data/adb/secondspace/owned` if that user still exists — a user the module created.
+2. Otherwise use `/data/adb/secondspace/space.id` if that user still exists — a user the owner
+   adopted explicitly with `ssctl adopt <id>`.
+3. Otherwise there is no space, and routing stays off. The daemon never picks "the lowest secondary
+   user": that could be a work profile or guest, and `ssctl init` would then have stripped its lock
+   credential with `locksettings clear`.
 
-The id is mirrored as `secondspace.space` for the hook. The daemon accepts **only** `enter0` and
-`enter` + exactly that id; any other number is logged as `rejected request …` and dropped, so nothing
-else can use the request interface to switch users. `service.sh` only creates a user when no secondary
-user exists at all.
+`service.sh` creates a space only when there is no secondary user at all. If a secondary user exists
+but is not recorded, it does nothing and logs the `ssctl adopt <id>` command. `ssctl init` refuses in
+the same situation and prints the same opt-in. An adopted user's lock credential is never touched:
+`prepare_space2()` only clears a credential when `owned` matches the id, i.e. when the module created
+that user itself.
+
+The id is mirrored as `secondspace.space` for the hook. The hook reads it with **no default**: a
+missing or unreadable id means "do not route and let stock verification run" (the old fallback to user
+10 could have switched to an unrelated profile). The daemon accepts **only** `enter0` and `enter` +
+exactly that id; any other number is logged as `rejected request …`, acknowledged as `rejected`, and
+dropped.
 
 **Ownership.** `owned` is written only when the module runs `pm create-user` (in `service.sh` or
 `ssctl init`). `uninstall.sh` deletes a user **only** when `owned` matches an existing user and that id
@@ -159,9 +178,10 @@ profile.
 `service.sh` (late start):
 1. Wait for `sys.boot_completed`, plus 5 s.
 2. Respect `/data/adb/secondspace/disabled`.
-3. Create Space 2 only if there is no secondary user.
-4. **Boot guard:** if the current user is not 0, switch to 0 and dismiss the keyguard. Space 2 has no
-   credential, so coming up inside it would mean an unlocked second space after any reboot.
+3. Create Space 2 only if there is no secondary user; never adopt an existing one.
+4. **Boot guard:** if the current user is the recorded space user, switch to 0 and dismiss the
+   keyguard. Space 2 has no credential, so coming up inside it would mean an unlocked second space
+   after any reboot. Another profile the owner booted into is left alone.
 5. Drop the stale pid file, then run `ssd` in a restart loop (`daemon exited, restarting in 5s`).
 
 `post-fs-data.sh` only creates/repairs the data dir and its modes.
@@ -169,16 +189,19 @@ profile.
 ## 9. Install / uninstall
 
 - `customize.sh` creates `/data/adb/secondspace`, fixes modes on `bin/*`, prints what the app is for.
-- `uninstall.sh` stops the daemon, deletes the space user (`pm remove-user`, which deletes its apps and
-  data) **only when `/data/adb/secondspace/owned` names that user**, removes the SystemUI mirrors, then
-  removes `/data/adb/secondspace`. A user the module did not create is left completely alone.
+- `uninstall.sh` verifies `/proc/<pid>/cmdline` before killing the daemon, deletes the space user
+  (`pm remove-user`, which deletes its apps and data) **only when `/data/adb/secondspace/owned` names
+  that user**, removes every SecondSpace file in both users (SystemUI config/id/current/request/ack/
+  heartbeat mirrors and the app's own copies), then removes `/data/adb/secondspace`. A user the module
+  did not create is left completely alone.
 
 ## 10. Build pipeline
 
 `tools/build.sh`: compile Xposed stubs (`hook/api`, compile-time only) → compile sources against
 `android.jar` → `aapt2 compile/link` (manifest, assets, `xposedscope` array) → `d8` → `zipalign` →
-`apksigner` (throwaway key `hook/secondspace.jks`, password `android`, so reinstalls upgrade instead of
-conflicting) → `apksigner verify --print-certs`.
+`apksigner` (a **git-ignored** key from `hook/signing.properties` or `SS_KEYSTORE`/`SS_STOREPASS`;
+`tools/build.sh` refuses to sign without one) → `apksigner verify --print-certs`. Keep the same key
+across releases so installs upgrade instead of conflicting.
 
 `tools/zipmod.py`: Python `zipfile` with explicit entry modes (0755 for scripts, 0644 otherwise). Java's
 `jar` was abandoned because KernelSU Next reported `could not find eocd` on its output. The zip is

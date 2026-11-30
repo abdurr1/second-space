@@ -19,6 +19,7 @@ __pycache__/
 # Bundled toolchain — reinstallable, hundreds of MB
 tools/sdk/
 tools/cache/
+tools/avd/
 
 # Local agent/workspace metadata
 .freebuff/
@@ -27,6 +28,7 @@ tools/cache/
 # Superseded releases; only the current APK + zip live in dist/
 dist/SecondSpace-v1.0.apk
 dist/secondspace-v1.6.zip
+dist/*-source.zip
 dist/secondspace-v1.0.zip
 dist/secondspace-v1.1.zip
 dist/secondspace-v1.2.zip
