@@ -11,10 +11,10 @@ export MSYS_NO_PATHCONV=1
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-APK="$ROOT/dist/SecondSpace-v1.0.apk"
-ZIP="$ROOT/dist/secondspace-v1.0.zip"
-[ -f "$APK" ] && [ -f "$ZIP" ] || { echo "build first: bash tools/build.sh && bash tools/package.sh" >&2; exit 1; }
-
+# Newest artifacts, so this keeps working across version bumps.
+APK=$(ls -1t "$ROOT"/dist/SecondSpace-v*.apk 2>/dev/null | head -1)
+ZIP=$(ls -1t "$ROOT"/dist/secondspace-v*.zip 2>/dev/null | head -1)
+[ -n "$APK" ] && [ -n "$ZIP" ] || { echo "build first: bash tools/build.sh && bash tools/package.sh" >&2; exit 1; }
 adb wait-for-device
 
 echo "== 1. companion app =="
@@ -25,13 +25,13 @@ adb shell 'pm install-existing --user 10 com.secondspace.hook' || \
 
 echo "== 2. module zip onto storage =="
 adb push "$ZIP" /sdcard/Download/ >/dev/null
-adb shell 'ls -l /sdcard/Download/secondspace-v1.0.zip'
+adb shell "ls -l /sdcard/Download/$(basename "$ZIP")"
 
 S0=s; U0=u; SU=$S0$U0
 if adb shell "$SU -c id" 2>/dev/null | grep -q 'uid=0'; then
   echo "== 3. shell has superuser: installing module from CLI =="
-  adb shell "$SU -c \"ksud module install /sdcard/Download/secondspace-v1.0.zip\"" || \
-    adb shell "$SU -c \"magisk --install-module /sdcard/Download/secondspace-v1.0.zip\""
+  adb shell "$SU -c \"ksud module install /sdcard/Download/$(basename "$ZIP")\"" || \
+    adb shell "$SU -c \"magisk --install-module /sdcard/Download/$(basename "$ZIP")\""
   adb shell "$SU -c 'sh /data/adb/modules/secondspace/bin/ssctl init'"
   adb shell "$SU -c 'sh /data/adb/modules/secondspace/bin/ssctl status'"
 else
@@ -40,7 +40,7 @@ else
 Install the module from the manager instead of adb:
 
   KernelSU Next -> Modules -> Install from storage
-                -> Download/secondspace-v1.0.zip
+                -> Download/secondspace-v<version>.zip
                 -> reboot
 
 The module initialises Space 2 itself at boot (user 10 already exists) and

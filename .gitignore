@@ -1,3 +1,10 @@
+# Signing material stays OUT of the repository: a committed keystore lets anyone
+# sign an APK that Android accepts as an update. tools/build.sh reads
+# hook/signing.properties (or SS_KEYSTORE / SS_STOREPASS / SS_KEYPASS / SS_KEYALIAS).
+hook/*.jks
+hook/*.keystore
+hook/signing.properties
+
 # Build output
 build/
 ktmp/
@@ -17,7 +24,9 @@ tools/cache/
 .freebuff/
 .cloud-attachments/
 
-# Superseded module builds; the current zip lives in dist/
+# Superseded releases; only the current APK + zip live in dist/
+dist/SecondSpace-v1.0.apk
+dist/secondspace-v1.6.zip
 dist/secondspace-v1.0.zip
 dist/secondspace-v1.1.zip
 dist/secondspace-v1.2.zip

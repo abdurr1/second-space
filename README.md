@@ -130,17 +130,17 @@ if you prefer adb.
 
 1. **Install the prerequisites** — KernelSU Next, Zygisk Next, Vector. Reboot and confirm root works
    and Vector shows as active.
-2. **Flash the module** — in KernelSU Next: *Modules → Install from storage →* `secondspace-v1.6.zip`
+2. **Flash the module** — in KernelSU Next: *Modules → Install from storage →* `secondspace-v1.7.0.zip`
    (from [`dist/`](dist/) or the Releases page). Reboot.
    On first boot the module creates Space 2 if needed, forces the device into user 0, and starts the
    daemon (it restarts itself if it ever dies).
 3. **Enable the hook** — open Vector, enable **Second Space**, and make sure the scope includes
    **System UI** (`com.android.systemui`). The module declares the scope itself, so it is normally
    pre-ticked. Reboot (or restart System UI) so the hook loads.
-4. **Install the companion app** — `dist/SecondSpace-v1.0.apk`, in *both* users:
+4. **Install the companion app** — `dist/SecondSpace-v1.7.0.apk`, in *both* users:
 
    ```bash
-   adb install -r dist/SecondSpace-v1.0.apk
+   adb install -r dist/SecondSpace-v1.7.0.apk
    adb shell pm install-existing --user 11 com.secondspace.hook   # id from `ssctl status`
    ```
 
@@ -150,8 +150,10 @@ if you prefer adb.
    * *Space PIN* (4–12 digits) — what you type on the main lock screen,
    * *Main PIN* (optional but needed for the reverse path) — your normal phone PIN.
 
-   Save. The status line should read
-   `Space: 0 | Space 2 PIN: set | Main PIN: set`.
+   Save. The line under the buttons then shows `Space: 0 | Space 2 PIN: set | Main PIN: set` and
+   `Router: ready`. **`ready` is the part that matters** — it comes back from the root daemon, which
+   means the config was adopted and mirrored for System UI. *Root daemon not reporting* means the
+   PIN is stored but nothing will route yet (module not installed, or not running).
 6. **Test it** — lock the phone, type the *Space PIN* → you land in Space 2. Lock again, type the
    *Main PIN* → you are back in the main space.
 
@@ -166,10 +168,14 @@ mirrors it to the hook.
 - **Change a PIN:** open the app in the main space. A new Space PIN can be set without the old one
   (you are already unlocked in the main space); the main PIN is only replaced when you type a new one.
   Leave the main PIN fields blank to keep the stored one.
-- **Forget the Space PIN:** *Forget Space 2 PIN*, or as root `ssctl reset-pin`.
-- **Wipe Space 2:** remove the module — `uninstall.sh` switches back to the main space and deletes the
-  space user **and all of its data**. To keep the module but start the space over, delete the user from
-  Settings (if exposed) or `pm remove-user <id>` as root, then reboot; the module recreates it.
+- **Forget the Space PIN:** *Forget Space 2 PIN*, or as root `ssctl reset-pin`. Both delete the PIN
+  everywhere it exists — the root copy and *both* lock-screen mirrors — and the app only says so after
+  the daemon confirms it. The old PIN stops working immediately.
+- **Wipe Space 2:** remove the module. `uninstall.sh` deletes the space user and its data **only if
+  this module created that user** (it records the id in `/data/adb/secondspace/owned`). A secondary
+  user you created yourself — a work profile, a guest — is never guessed at and never deleted; the
+  uninstall script tells you to remove it from Settings yourself. To keep the module but start the
+  space over, delete the user as root (`pm remove-user <id>`) and reboot; the module recreates it.
 
 ## Everyday commands
 
@@ -179,13 +185,17 @@ All of these need root (`su -c …`) — the daemon does not accept requests fro
 ssctl status        # current user, users, config hash, SystemUI mirror, daemon pid
 ssctl log 40        # last 40 lines of the daemon log
 ssctl adopt         # force the app's config to be adopted + mirrored
-ssctl reset-pin     # forget the stored PINs
+ssctl reset-pin     # delete the stored PINs (root copy + both mirrors)
+ssctl enter         # ask the daemon to switch to Space 2
 ssctl enter0        # ask the daemon to switch back to the main space
 ssctl switch 0      # switch immediately (no request file involved)
+ssctl switch <id>   # switch to Space 2; any other id is refused
 ```
 
-> `ssctl`'s `init` / `switch 10` paths still assume the historical user id 10. The daemon itself
-> discovers the real id (`/data/adb/secondspace/space.id`), so check `ssctl status` first.
+Every id `ssctl` uses comes from the same discovery the daemon uses (`owned`, then
+`/data/adb/secondspace/space.id`), so `init`, `switch` and `enter` follow the space even when it is
+not user 10. The daemon itself accepts only two switch requests: `enter0`, and `enter` followed by the
+*exact* id of the space — anything else is logged and ignored.
 
 Logs without root:
 
@@ -199,8 +209,8 @@ adb logcat -s SecondSpace                               # hook
 No Gradle, no network. You need a JDK with `javac` and Android SDK **build-tools** + `android.jar`.
 
 ```bash
-bash tools/build.sh            # -> dist/SecondSpace-v1.0.apk (signed + verified)
-python3 tools/zipmod.py        # -> dist/secondspace-v1.6.zip (flashable module)
+bash tools/build.sh            # -> dist/SecondSpace-v1.7.0.apk (signed + verified)
+python3 tools/zipmod.py        # -> dist/secondspace-v1.7.0.zip (flashable module)
 ```
 
 `tools/build.sh` finds the SDK in `ANDROID_SDK` / `ANDROID_HOME` / `tools/sdk`, and the JDK in
@@ -210,6 +220,11 @@ are deliberately **not** packaged — Vector injects the real API at runtime.
 The module zip is built with Python's `zipfile`, not `jar`: Java's archiver emits data descriptors
 and occasional zip64 fields that KernelSU Next's minimal reader rejects with
 `could not find eocd`.
+
+**Signing.** No signing key is in this repository, and none should ever be added: a committed keystore
+lets anyone sign an APK that Android accepts as an update to this one. `tools/build.sh` reads the
+keystore path and passwords from `hook/signing.properties` (git-ignored) or from `SS_KEYSTORE`,
+`SS_STOREPASS`, `SS_KEYPASS`, `SS_KEYALIAS`, and refuses to sign without them.
 
 Optional `make` shortcuts: `make apk`, `make zip`, `make check`, `make clean`.
 
@@ -230,8 +245,9 @@ Step-by-step diagnosis, with the exact log lines to look for, is in
 ## FAQ
 
 **Does this wipe or modify my main space?**
-No. It creates/uses a separate Android user. Your apps, data and PIN in user 0 are untouched. (Removing
-the module does delete Space 2 and its data — that is the reset path.)
+No. It creates/uses a separate Android user. Your apps, data and PIN in user 0 are untouched. Removing
+the module deletes Space 2 and its data — but only when the module created that user; it never deletes
+a profile you made yourself.
 
 **Why not just use Settings → Users?**
 One UI does not expose a usable multi-user switch, and even if it did, the lock screen would still
@@ -275,8 +291,13 @@ Be clear-eyed about what this is:
 - Typing the space PIN on the lock screen is indistinguishable from a normal unlock to an observer —
   that is the feature, and also why this is not protection against a targeted attacker who knows the
   scheme exists.
-- The hook suppresses verification *before* the stock method runs, so a space PIN attempt can never
-  consume user 0's failed-attempt budget or trigger auto-wipe.
+- The hook writes the switch request *first* and only suppresses the stock verification once the
+  request is really on disk. If it cannot queue the request it leaves normal verification alone and
+  shows an error — a correct space PIN is never swallowed without a switch.
+- Once the request is queued, the stock method is skipped, so a space PIN attempt can never consume
+  user 0's failed-attempt budget or trigger auto-wipe.
+- Nothing routes without a readable config: deleting the config removes both System UI mirrors in the
+  same pass, so there is no window where a "forgotten" PIN still opens the space.
 
 This is a convenience/privacy-partition feature, not a security boundary. Don't store the only copy of
 something you cannot lose inside Space 2.
@@ -290,13 +311,13 @@ hook/                    LSPosed/Vector module (Java, no Gradle)
   src/…/MainActivity.java companion app: set PINs / return to main
   api/                   compile-time Xposed stubs (not packaged)
   res/, assets/          scope declaration, xposed_init
-  secondspace.jks        throwaway dev signing key (password: android)
+  signing.properties     signing key location + passwords (git-ignored, not shipped)
 module/                  KernelSU/Magisk module
   bin/ssd                root daemon: discovery, mirroring, switching
   bin/ssctl              root CLI
   service.sh             boot: create space if missing, boot guard, start daemon
   post-fs-data.sh        early boot: data dir hygiene
-  uninstall.sh           remove the space user and its data
+  uninstall.sh           remove the space user (only if the module created it)
   customize.sh           installer
 tools/                   build + packaging + adb diagnostics
 docs/                    architecture, troubleshooting, banner
@@ -305,14 +326,24 @@ dist/                    signed APK and flashable module zips
 
 ## Status & roadmap
 
-**Works:** forward PIN routing, reverse PIN routing, PIN change, returning via the app, reboot boot
-guard, space re-creation after a wipe (with a new id).
+**Works:** forward PIN routing, reverse PIN routing, PIN change, PIN removal that really removes it,
+returning via the app, reboot boot guard, space re-creation after a wipe (with a new id).
+
+| Device | One UI | Status |
+| --- | --- | --- |
+| Galaxy S22 `SM-S901B` | 8 | **Tested** (Android 16, KernelSU Next, Zygisk Next, Vector 2.2) |
+| Galaxy S22 Ultra | 8 | Untested |
+| Galaxy S23 / S24 / S25 | 8 | Untested |
+
+Untested rows are testing targets, not compatibility claims. A report with your device, build and
+`ssctl status` output is the most useful contribution this project can get.
 
 Still rough:
 
-- `ssctl` still assumes user 10 in `init`/`switch 10` (the daemon does not).
 - The keyguard may repaint late after a switch; the daemon dismisses it twice, but a cold first switch
   can still take a few seconds.
+- Only one configuration path is tested on one device. Other Samsung models, work profiles and Secure
+  Folder coexistence are unverified (see the compatibility table under [Status & roadmap](#status--roadmap)).
 - The companion app has no Material styling and no "verify current main PIN" step.
 - No automated on-device tests — the hook surface is firmware-specific.
 

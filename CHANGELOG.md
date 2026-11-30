@@ -1,7 +1,51 @@
 # Changelog
 
-All notable changes to this project. Version numbers match `module/module.prop`; the APK keeps its
-own `versionName` (1.0) because it changes far less often than the root side.
+All notable changes to this project. The module (`module/module.prop`) and the APK (`AndroidManifest`
+`versionName`) now share one release number, so a release pairs unambiguously: **v1.7.0** is
+`secondspace-v1.7.0.zip` + `SecondSpace-v1.7.0.apk`.
+
+## [1.7.0] — 2026-11-30
+
+**Reliability release.** Fixes the bugs that could cost somebody data or a working PIN.
+
+### Fixed
+- **Uninstall could delete the wrong Android user.** With no `space.id`, `uninstall.sh` picked the
+  lowest secondary user other than 0/150 — which could be the owner's own profile. The module now
+  writes `/data/adb/secondspace/owned` when *it* creates the space, and uninstall deletes a user only
+  when that marker matches. Otherwise it leaves every user and every byte of data alone and says so.
+- **"Forget PIN" did not forget the PIN.** The app deleted its own config and sent `reload`, but the
+  daemon kept the canonical copy and System UI's mirror, so the old PIN kept working. There is now an
+  explicit `clearpin` request that deletes the root config, both System UI mirrors and the app copies,
+  verifies none remain, and records a deletion timestamp so a stale leftover file cannot resurrect it.
+  `ssctl reset-pin` does the same thing.
+- **A correct space PIN could be swallowed.** The hook suppressed the stock verification before writing
+  the switch request; a failed write meant the PIN was accepted and nothing happened. The request is now
+  written and checked first, and stock verification runs if it fails.
+- **The daemon accepted arbitrary numeric switches.** `enter` + any number switched users. Only
+  `enter0` and `enter<exact space id>` are accepted now; everything else is logged and dropped.
+- **`ssctl enter0`/`enter10` wrote to a directory the daemon never read.** They now write to System UI's
+  data dir, which is polled. `ssctl init`/`switch`/`enter` use the discovered space id instead of 10.
+- **Competing config copies.** The daemon adopted from four app directories in arbitrary order, so two
+  files could overwrite each other. It now reads only the main user's app (device-encrypted copy first,
+  newest wins) and publishes the mirrors read-only.
+- **Config fields were trusted.** Iteration count, salt and hash lengths and file size are now validated
+  before they reach PBKDF2, and PINs must be digits within the documented length.
+
+### Added
+- `secondspace.state` in the app's data dir (`cfg`, `space`, `current`, `daemon`), so the app can show
+  **Router: ready** instead of claiming success the moment it wrote a file.
+- The app now asks for confirmation after Save and Forget, and reports honestly when the daemon is
+  silent.
+- The daemon removes stale mirrors when no config exists, so "no PIN" really means no routing.
+
+### Security
+- The signing keystore is **no longer tracked**. `tools/build.sh` reads the key path and passwords from
+  a git-ignored `hook/signing.properties` (or `SS_KEYSTORE`/`SS_STOREPASS`/`SS_KEYPASS`/`SS_KEYALIAS`)
+  and refuses to sign without them. Existing local keys keep working, so APK upgrade compatibility is
+  unaffected; anyone publishing a fork should use their own key.
+
+### Changed
+- One release number for module and APK (module `v1.7.0`/code 8, APK `1.7.0`/code 2).
 
 ## [1.6] — 2026-11-30
 

@@ -10,8 +10,14 @@ contributions are reports from **other One UI versions** and fixes to the hook's
   Windows box with only a JDK and build-tools.
 - **Never hardcode a user id.** Android assigns the next free id; the daemon discovers it and the hook
   reads it from `secondspace.space`. Anything that assumes `10` is a bug.
-- **PINs never leave SystemUI.** Verification happens in-process with PBKDF2. Requests crossing to the
-  root daemon are one-line commands (`enter0`, `enter<N>`, `reload`) — never credentials.
+- **Never delete a user you did not create.** `/data/adb/secondspace/owned` is written only when the
+  module creates the space, and `uninstall.sh` deletes a user only when it matches that marker.
+- **PINs never go to the daemon.** The app receives both PINs during setup and hashes them in memory;
+  runtime verification happens inside SystemUI with PBKDF2. No plaintext PIN is ever written to disk,
+  logged, or sent to the root daemon — requests crossing to it are one-line commands (`enter0`,
+  `enter<N>`, `clearpin`, `reload`).
+- **No signing keys, ever.** `hook/*.jks`, `hook/*.keystore` and `hook/signing.properties` are
+  git-ignored and CI fails if a key is tracked. Use your own key locally.
 - **Fail safe.** If the config is missing or unreadable, or no keyguard class matches, the hook must
   return and let stock verification run. No bootloops, no lockouts, no "PIN accepted but nothing
   happens" without a log line saying why.
@@ -19,7 +25,7 @@ contributions are reports from **other One UI versions** and fixes to the hook's
 ## Building
 
 ```bash
-bash tools/build.sh        # signed APK -> dist/SecondSpace-v1.0.apk
+bash tools/build.sh        # signed APK -> dist/SecondSpace-v<versionName>.apk
 python3 tools/zipmod.py    # flashable module -> dist/secondspace-v<version>.zip
 make check                 # shell/python syntax + layout sanity
 ```
@@ -38,7 +44,7 @@ Before opening a PR:
 ## Testing on device
 
 ```bash
-adb install -r dist/SecondSpace-v1.0.apk
+adb install -r dist/SecondSpace-v1.7.0.apk
 adb shell pm install-existing --user 11 com.secondspace.hook
 adb shell tail -f /data/local/tmp/secondspace-ssd.log
 adb logcat -s SecondSpace

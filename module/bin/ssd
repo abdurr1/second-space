@@ -2,15 +2,22 @@
 # Second Space router daemon (runs as root, started by service.sh).
 #
 # Responsibilities:
-#   * discover which Android user is "Space 2" (its id is NOT guaranteed to be
-#     10: creating a user from Settings hands out the next free id),
-#   * adopt the PBKDF2 config written by the companion app,
+#   * know which Android user is "Space 2" (its id is NOT guaranteed to be 10:
+#     creating a user from Settings hands out the next free id),
+#   * adopt the PBKDF2 config written by the companion app -- from ONE
+#     authoritative source: the main user's copy of the app,
 #   * mirror that config where each user's SystemUI can read it,
-#   * consume switch requests dropped by the lock-screen hook / the app
-#     and perform the actual user switch.
+#   * consume switch / clear-pin requests dropped by the lock-screen hook or the
+#     app, and perform the actual user switch,
+#   * publish a small state file the app can read to show whether the router is
+#     really working.
 #
 # Nothing here ever sees a PIN in plaintext: the hook verifies it inside
 # SystemUI and only a switch command reaches this daemon.
+#
+# Ownership: the module writes $CONF/owned only when IT created the user. That
+# marker is the only thing uninstall.sh will ever delete a user for, so a
+# profile the user created themselves is never removed automatically.
 
 CONF=/data/adb/secondspace
 LOG="$CONF/ssd.log"
@@ -18,6 +25,9 @@ LOG="$CONF/ssd.log"
 MIRROR=/data/local/tmp/secondspace-ssd.log
 HOOK_CFG="$CONF/hook.cfg"
 SPACE_ID_FILE="$CONF/space.id"
+OWNED_FILE="$CONF/owned"
+CLEARED_AT="$CONF/cleared-at"
+REQ_MARKER="$CONF/requests-dir"
 
 SYS0_DIR=/data/user_de/0/com.android.systemui
 SYS0_CFG="$SYS0_DIR/secondspace.cfg"
@@ -25,10 +35,14 @@ SYS0_REQ="$SYS0_DIR/secondspace.request"
 
 # Companion app data dirs. getDataDir() is credential-encrypted storage
 # (/data/user/0/...) for a normal app, but device-encrypted storage
-# (/data/user_de/0/...) when the app is direct-boot aware -- so look in both
-# instead of betting on one.
-APP0_DIRS="/data/user/0/com.secondspace.hook /data/user_de/0/com.secondspace.hook"
-APP10_DIRS="/data/user/10/com.secondspace.hook /data/user_de/10/com.secondspace.hook"
+# (/data/user_de/0/...) when the app is direct-boot aware -- so look in both.
+# Only the MAIN user's copies are read: the app can only set a PIN from the main
+# space, and having one authoritative source stops stale copies fighting over
+# the daemon's config.
+APP0_DIRS="/data/user_de/0/com.secondspace.hook /data/user/0/com.secondspace.hook"
+
+# Largest config we will ever copy into place (a real one is ~200 bytes).
+MAX_CFG_BYTES=4096
 
 mkdir -p "$CONF"
 chmod 0700 "$CONF"
@@ -40,10 +54,17 @@ log() {
   chmod 0644 "$MIRROR" 2>/dev/null
 }
 
-# Space 2's user id. Reuses a cached value while that user still exists, else
-# picks the lowest secondary user that is neither the main user (0) nor Secure
-# Folder (150).
+# Space 2's user id: the one we created (owned), else the cached discovered id
+# while that user still exists, else the lowest secondary user that is neither
+# the main user (0) nor Secure Folder (150).
 space_id() {
+  if [ -f "$OWNED_FILE" ]; then
+    owned=$(cat "$OWNED_FILE" 2>/dev/null | tr -cd '0-9')
+    if [ -n "$owned" ] && pm list users 2>/dev/null | grep -q "UserInfo{$owned:"; then
+      echo "$owned"
+      return 0
+    fi
+  fi
   if [ -f "$SPACE_ID_FILE" ]; then
     cached=$(cat "$SPACE_ID_FILE" 2>/dev/null | tr -cd '0-9')
     if [ -n "$cached" ] && pm list users 2>/dev/null | grep -q "UserInfo{$cached:"; then
@@ -56,7 +77,7 @@ space_id() {
   if [ -n "$id" ]; then
     echo "$id" > "$SPACE_ID_FILE"
     chmod 0600 "$SPACE_ID_FILE"
-    log "space user discovered: $id"
+    log "space user discovered: $id (not created by the module)"
     echo "$id"
     return 0
   fi
@@ -81,7 +102,7 @@ chmod 0600 "$CONF/ssd.pid"
 
 SPACE=$(space_id)
 log "daemon start (pid $$) user=$(am get-current-user 2>/dev/null) space=${SPACE:-none} config=$( [ -f "$HOOK_CFG" ] && echo present || echo absent )"
-log "paths: cfg0=$SYS0_CFG cfg_space=/data/user_de/${SPACE:-?}/com.android.systemui/secondspace.cfg"
+log "config source: $APP0_DIRS"
 
 # Switching to a user that is not running yet takes far longer than the 3 s this
 # used to allow: the cold switch to Space 2 was seen still reporting user 0 after
@@ -123,39 +144,101 @@ switch_user() {
   return 1
 }
 
+# The newest config the companion app wrote in the main space, if it is a sane
+# size. There is deliberately only this one source: mirrors are published
+# read-only, never adopted back, so two copies cannot overwrite each other.
+newest_app_cfg() {
+  best=""
+  for d in $APP0_DIRS; do
+    f="$d/secondspace.cfg"
+    [ -f "$f" ] || continue
+    size=$(stat -c %s "$f" 2>/dev/null)
+    [ -n "$size" ] && [ "$size" -le "$MAX_CFG_BYTES" ] || continue
+    if [ -z "$best" ] || [ "$f" -nt "$best" ]; then
+      best="$f"
+    fi
+  done
+  echo "$best"
+}
+
 adopt_config() {
-  src="$1"
-  [ -f "$src" ] || return 0
-  if cmp -s "$src" "$HOOK_CFG" 2>/dev/null; then
+  src=$(newest_app_cfg)
+  [ -n "$src" ] || return 0
+  # A PIN removed from the app must stay removed: ignore any copy older than
+  # the deletion, otherwise a leftover file resurrects a forgotten PIN.
+  if [ -f "$CLEARED_AT" ] && [ ! "$src" -nt "$CLEARED_AT" ]; then
+    return 0
+  fi
+  # Compare contents, not just mtimes: two saves within the same second have
+  # equal timestamps, and the second one must still win. Comparing content is
+  # safe now that there is exactly one source -- nothing to ping-pong with.
+  if [ -f "$HOOK_CFG" ] && cmp -s "$src" "$HOOK_CFG"; then
     return 0
   fi
   cp -f "$src" "$HOOK_CFG" && chmod 0600 "$HOOK_CFG"
   log "adopted config from $src"
 }
 
-adopt_all() {
-  for d in $APP0_DIRS; do
-    adopt_config "$d/secondspace.cfg"
-  done
-  for d in $APP10_DIRS; do
-    adopt_config "$d/secondspace.cfg"
-  done
-  if [ -n "$SPACE" ] && [ "$SPACE" != "10" ]; then
-    for d in "/data/user/$SPACE/com.secondspace.hook" "/data/user_de/$SPACE/com.secondspace.hook"; do
-      adopt_config "$d/secondspace.cfg"
-    done
+# DELETE the PIN everywhere: canonical copy, every SystemUI mirror, and the
+# app-side copies, then verify nothing is left. Used by both the app's Forget
+# button (via the clearpin request) and `ssctl reset-pin`.
+clear_pin() {
+  date +%s > "$CLEARED_AT" 2>/dev/null
+  chmod 0600 "$CLEARED_AT" 2>/dev/null
+  rm -f "$HOOK_CFG" "$SYS0_CFG" "$SYS0_DIR/secondspace.space"
+  if [ -n "$SPACE" ]; then
+    rm -f "/data/user_de/$SPACE/com.android.systemui/secondspace.cfg" \
+          "/data/user_de/$SPACE/com.android.systemui/secondspace.space"
   fi
+  for d in $APP0_DIRS; do
+    rm -f "$d/secondspace.cfg" 2>/dev/null
+  done
+  if [ -f "$HOOK_CFG" ] || [ -f "$SYS0_CFG" ]; then
+    log "clear pin: FAILED (config still present)"
+    return 1
+  fi
+  log "clear pin: done (no config remains)"
+  publish_state
+  return 0
+}
+
+# Publish a small, app-readable status file next to the app's own data, so the
+# companion app can say "router ready" instead of guessing. Ownership is taken
+# from the directory itself (the app's uid), exactly like the SystemUI mirror.
+publish_state() {
+  cfg=absent
+  [ -f "$HOOK_CFG" ] && cfg=present
+  body="cfg=$cfg
+space=${SPACE:-none}
+current=${CURRENT:-none}
+daemon=$$"
+  for d in $APP0_DIRS; do
+    [ -d "$d" ] || continue
+    f="$d/secondspace.state"
+    [ "$(cat "$f" 2>/dev/null)" = "$body" ] && continue
+    echo "$body" > "$f" 2>/dev/null || continue
+    owner=$(stat -c %u:%g "$d" 2>/dev/null)
+    [ -n "$owner" ] && chown "$owner" "$f" 2>/dev/null
+    chmod 0600 "$f" 2>/dev/null
+    restorecon "$f" 2>/dev/null
+  done
 }
 
 mirror_one() {
   dir="$1"
   dst="$2"
   idfile="$(dirname "$dst")/secondspace.space"
-  [ -f "$HOOK_CFG" ] || return 0
+
+  # No config means no routing: remove any stale mirror so a forgotten PIN
+  # really stops working (the hook then falls through to stock verification).
+  if [ ! -f "$HOOK_CFG" ]; then
+    [ -e "$dst" ] && { rm -f "$dst" "$idfile" 2>/dev/null; log "mirror removed: $dst"; }
+    return 0
+  fi
   [ -d "$dir" ] || return 0
 
   # The mirror must belong to whoever owns SystemUI's data dir -- on One UI 8
-  # SystemUI runs as its own uid (10053 for user 0, 1010053 for user 10), NOT as
+  # SystemUI runs as its own uid (10053 for user 0, 1010053 for user 11), NOT as
   # uid 1000. Handing it a 0600 file owned by 1000 is unreadable to it: f.isFile()
   # still answers true (no owner check for stat), so the hook happily reports
   # cfg=true while every PIN attempt reads nothing. Take the owner from the
@@ -206,22 +289,37 @@ mirror_config() {
                             "/data/user_de/$SPACE/com.android.systemui/secondspace.cfg"
 }
 
+# Only the two switches this module actually owns are accepted: the main user,
+# and the exact id of the space the daemon discovered. Anything else (a nudge
+# from some other app, a typo, a stale id) is logged and ignored.
 consume() {
   req="$1"
   [ -f "$req" ] || return 0
   cmd=$(cat "$req" 2>/dev/null | tr -d ' \r\n\t')
   rm -f "$req" 2>/dev/null
   case "$cmd" in
-    enter0)  switch_user 0 ;;
-    enter[0-9]*) switch_user "${cmd#enter}" ;;
-    reload)  adopt_all; mirror_config ;;
-    "")      : ;;
-    *)       log "unknown request '$cmd' from $req" ;;
+    enter0)   switch_user 0 ;;
+    enter*)
+      target=${cmd#enter}
+      case "$target" in
+        ''|*[!0-9]*) log "rejected request '$cmd' from $req (not a user id)" ; return 0 ;;
+      esac
+      if [ -n "$SPACE" ] && [ "$target" = "$SPACE" ]; then
+        switch_user "$SPACE"
+      else
+        log "rejected request '$cmd' from $req (not the Second Space user ${SPACE:-?})"
+      fi
+      ;;
+    clearpin) clear_pin ;;
+    reload)   adopt_config; mirror_config; publish_state ;;
+    "")       : ;;
+    *)        log "unknown request '$cmd' from $req" ;;
   esac
 }
 
 CURRENT=$(am get-current-user 2>/dev/null)
 log "current user at start: $CURRENT"
+publish_state
 
 while true; do
   if [ -z "$SPACE" ] || ! pm list users 2>/dev/null | grep -q "UserInfo{$SPACE:"; then
@@ -235,18 +333,14 @@ while true; do
       log "current user changed $CURRENT -> $cur"
       CURRENT="$cur"
     fi
+    publish_state
   fi
-  adopt_all
+  adopt_config
   mirror_config
   consume "$SYS0_REQ"
   [ -n "$SPACE" ] && consume "/data/user_de/$SPACE/com.android.systemui/secondspace.request"
-  for d in $APP10_DIRS; do
+  for d in $APP0_DIRS; do
     consume "$d/secondspace.request"
   done
-  if [ -n "$SPACE" ] && [ "$SPACE" != "10" ]; then
-    for d in "/data/user/$SPACE/com.secondspace.hook" "/data/user_de/$SPACE/com.secondspace.hook"; do
-      consume "$d/secondspace.request"
-    done
-  fi
   sleep 0.2
 done

@@ -18,23 +18,36 @@ The point of the split: **SystemUI is never given root, and the daemon never see
 /data/adb/secondspace/                 0700, root
   ssd.log                              daemon log
   ssd.pid                              single-instance pid (trusted only if /proc/<pid>/cmdline matches)
-  space.id                             discovered space user id
-  hook.cfg                             adopted copy of the app's config (source of truth for mirrors)
+  space.id                             cached discovered space user id
+  owned                                id of a user THIS module created; the only id uninstall may delete
+  cleared-at                           timestamp of the last PIN deletion (older app copies are ignored)
+  hook.cfg                             canonical config, copied from the main user's app
 
 /data/user_de/0/com.android.systemui/  SystemUI's device-encrypted dir (user 0)
   secondspace.cfg                      mirrored config, owner = dir owner, 0600, relabelled
   secondspace.space                    mirrored space user id
   secondspace.current                  mirrored *current* user id (refreshed every ~2 s)
-  secondspace.request                  one-line command: enter0 | enter<N> | reload
+  secondspace.request                  one-line command: enter0 | enter<spaceId> | clearpin | reload
 
 /data/user_de/<spaceId>/com.android.systemui/    same four files, for Space 2's SystemUI
 
 /data/user/0|de/0/com.secondspace.hook/          the app's own files (secondspace.cfg, .request)
+  secondspace.state                    daemon-published status: cfg / space / current / daemon
 /data/user/<spaceId>|de/<spaceId>/com.secondspace.hook/   same, inside Space 2
 ```
 
 `getDataDir()` is CE storage for a normal app but DE storage for a direct-boot-aware one, so the daemon
 looks in **both** `/data/user/...` and `/data/user_de/...` instead of betting on one.
+
+**One source of truth.** Only the *main user's* app config is ever adopted: the app can only set a PIN
+from the main space, and allowing several copies to be adopted in arbitrary order let two files
+overwrite each other. Between the CE and DE copies the newest wins, and copies older than
+`cleared-at` are ignored, so a forgotten PIN cannot come back from a leftover file. Mirrors are
+written only, never read back.
+
+The `secondspace.state` file is what lets the app tell the truth: it is written into the app's own data
+dir with the directory's owner and mode (the same trick as the SystemUI mirror), so the app can show
+`Router: ready` instead of assuming success.
 
 ## 3. Config format
 
@@ -48,6 +61,10 @@ v3:<iterations>:<spaceSaltB64>:<spaceHashB64>:<mainSaltB64>:<mainHashB64>
 - `-` in either main field means "no main PIN stored". Legacy `v1:<iters>:<salt>:<hash>` (space PIN
   only) is still read, so an old setup keeps working until the app rewrites the file.
 - Comparison is `MessageDigest.isEqual`, so it is constant-time.
+- **Everything read from disk is validated before it reaches PBKDF2**: file size ≤ 4 KiB, iteration
+  count within 50 000–1 000 000, 16–64 byte salts, exactly 32-byte hashes, both main fields present or
+  both absent, and PINs must be 4–12 digits. The iteration count is the field that could otherwise make
+  the keypad grind inside SystemUI.
 
 The main PIN has to be stored: SystemUI running inside Space 2 cannot ask user 0's gatekeeper to check
 it, and the whole feature exists to avoid double unlocks.
@@ -66,8 +83,11 @@ main  && currentUser != MAIN(0)    -> "enter0"
 otherwise                          -> return; stock verification runs untouched
 ```
 
-When a command is chosen: `param.setResult(null)` (no failed attempt, no error toast), clear the keypad,
-write the request (atomic rename), toast, and 2.5 s later warn if the file is still there (daemon dead).
+When a command is chosen, the **order** matters: write the request (atomic rename), confirm the file
+exists, and only then `param.setResult(null)` (no failed attempt, no error toast) and clear the keypad.
+If the write fails, nothing is suppressed — stock verification runs and a toast says the daemon could
+not be reached, so a correct space PIN is never swallowed without a switch. 2.5 s later the hook warns
+if the request file is still there (daemon dead).
 
 ### Why "current user" and not the hook's own uid
 
@@ -106,7 +126,10 @@ Two constraints that cost the most debugging time:
    `chcon u:object_r:system_data_file:s0`), then re-checks.
 
 The mirror is re-applied whenever content, owner or the published space id changes — and `reload`
-requests force an adopt + mirror pass.
+requests force an adopt + mirror pass. When there is no canonical config (never set, or deleted), the
+mirrors are **removed** instead of left in place: that is what makes "forget the PIN" mean something.
+`clearpin` deletes the canonical copy, both SystemUI mirrors and the app copies, then verifies that
+none remain before logging `clear pin: done`.
 
 ## 7. User discovery
 
@@ -115,13 +138,21 @@ this device's space came back as **user 11**, which broke every path that assume
 
 Discovery (`space_id()`):
 
-1. Use `/data/adb/secondspace/space.id` if that user still exists.
-2. Otherwise pick the lowest user from `pm list users` that is neither `0` (main) nor `150`
-   (Secure Folder), and cache it.
+1. Use `/data/adb/secondspace/owned` if that user still exists — this is a user the module created.
+2. Otherwise use the cached `/data/adb/secondspace/space.id` if that user still exists.
+3. Otherwise pick the lowest user from `pm list users` that is neither `0` (main) nor `150`
+   (Secure Folder), and cache it (marked as *adopted*, not owned).
 
-The id is then mirrored as `secondspace.space` for the hook, and the daemon accepts `enter<N>` for any
-`N`. `service.sh` only creates a user when no secondary user exists at all; `uninstall.sh` removes
-whichever user is the space.
+The id is mirrored as `secondspace.space` for the hook. The daemon accepts **only** `enter0` and
+`enter` + exactly that id; any other number is logged as `rejected request …` and dropped, so nothing
+else can use the request interface to switch users. `service.sh` only creates a user when no secondary
+user exists at all.
+
+**Ownership.** `owned` is written only when the module runs `pm create-user` (in `service.sh` or
+`ssctl init`). `uninstall.sh` deletes a user **only** when `owned` matches an existing user and that id
+is not `0`/`150`. Otherwise it changes nothing and tells the owner to remove the user from Settings.
+Guessing "the lowest secondary user" would have been a very efficient way to delete somebody's work
+profile.
 
 ## 8. Boot behaviour
 
@@ -138,9 +169,9 @@ whichever user is the space.
 ## 9. Install / uninstall
 
 - `customize.sh` creates `/data/adb/secondspace`, fixes modes on `bin/*`, prints what the app is for.
-- `uninstall.sh` switches to user 0 if needed, `pm remove-user <spaceId>` (which deletes the space's
-  apps and data), then removes `/data/adb/secondspace`. Removing the module is therefore the reset
-  path — warn users.
+- `uninstall.sh` stops the daemon, deletes the space user (`pm remove-user`, which deletes its apps and
+  data) **only when `/data/adb/secondspace/owned` names that user**, removes the SystemUI mirrors, then
+  removes `/data/adb/secondspace`. A user the module did not create is left completely alone.
 
 ## 10. Build pipeline
 

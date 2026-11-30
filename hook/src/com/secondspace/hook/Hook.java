@@ -161,14 +161,27 @@ public class Hook implements IXposedHookLoadPackage {
 
             long now = System.currentTimeMillis();
             boolean duplicate = now - lastRequestMs < 1500L;
-            lastRequestMs = now;
+
+            // Ask the daemon FIRST, and only take over from the stock keyguard
+            // once the request is really on disk. Suppressing verification before
+            // that would swallow a correct Second Space PIN without switching
+            // users whenever the write failed (no space, read-only dir, ...).
+            if (!duplicate) {
+                try {
+                    writeRequest(command);
+                } catch (Throwable t) {
+                    log("could not queue " + command + ": " + t);
+                    toast("Second Space: could not contact the root daemon");
+                    return; // normal verification continues, untouched
+                }
+                lastRequestMs = now;
+            }
 
             // Suppress the stock verification: no failed attempt, no error toast.
             param.setResult(null);
             clearEntry(param.thisObject);
 
             if (!duplicate) {
-                writeRequest(command);
                 toast("enter0".equals(command)
                         ? "Returning to the main space\u2026"
                         : "Switching to Second Space\u2026");
@@ -343,7 +356,14 @@ public class Hook implements IXposedHookLoadPackage {
     }
 
     private static void writeRequest(String command) throws Exception {
-        File tmp = new File(reqFile.getParentFile(), "secondspace.request.tmp");
+        if (reqFile == null) {
+            throw new IllegalStateException("no request path");
+        }
+        File dir = reqFile.getParentFile();
+        if (dir == null || !dir.isDirectory()) {
+            throw new IllegalStateException("no request directory: " + dir);
+        }
+        File tmp = new File(dir, "secondspace.request.tmp");
         FileOutputStream fos = new FileOutputStream(tmp);
         try {
             fos.write(command.getBytes("UTF-8"));
@@ -353,6 +373,9 @@ public class Hook implements IXposedHookLoadPackage {
         }
         if (!tmp.renameTo(reqFile)) {
             throw new IllegalStateException("rename to " + reqFile + " failed");
+        }
+        if (!reqFile.isFile()) {
+            throw new IllegalStateException("request missing after rename");
         }
     }
 

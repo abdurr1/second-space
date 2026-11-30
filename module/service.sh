@@ -29,15 +29,31 @@ SPACE_UID=10
   # one when there is no secondary user at all -- never create a second space
   # next to an existing one, whose id may not be 10 (Settings hands out the next
   # free id).
+  #
+  # $CONF/owned records the id of a user THIS module created. uninstall.sh only
+  # ever removes a user listed there, so a profile the owner made themselves is
+  # never deleted by an uninstall.
   secondary=$(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p' \
     | grep -v -x -e 0 -e 150 | head -1)
   if [ -z "$secondary" ]; then
     log "no secondary user, creating user $SPACE_UID"
-    pm create-user --uid $SPACE_UID SecondSpace >/dev/null 2>&1 \
-      || pm create-user SecondSpace >/dev/null 2>&1
+    out=$(pm create-user --uid $SPACE_UID SecondSpace 2>&1) \
+      || out=$(pm create-user SecondSpace 2>&1)
+    log "create-user: $out"
+    secondary=$(echo "$out" | sed -n "s/.*'\([0-9][0-9]*\)'.*/\1/p" | head -1)
+    [ -n "$secondary" ] || secondary=$(pm list users 2>/dev/null \
+      | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p' | grep -v -x -e 0 -e 150 | head -1)
+    if [ -n "$secondary" ]; then
+      echo "$secondary" > "$CONF/owned"
+      chmod 0600 "$CONF/owned"
+      log "space 2 created as user $secondary (owned by the module)"
+    fi
     sleep 2
   else
     log "space 2 present as user $secondary"
+    if [ ! -f "$CONF/owned" ]; then
+      log "space 2 not created by the module: it will not be deleted on uninstall"
+    fi
   fi
 
   # Boot guard: Space 2 has no lock credential of its own, so never let the

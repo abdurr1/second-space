@@ -3,6 +3,8 @@ package com.secondspace.hook;
 import android.app.Activity;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.text.InputType;
 import android.view.Gravity;
@@ -15,17 +17,23 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 
 /**
  * Two jobs in one screen:
- *   * in the main space: set / change the Space 2 PIN (PBKDF2, 120k iterations)
+ *   * in the main space: set / change / remove the Space 2 PIN (PBKDF2)
  *   * in Space 2: go back to the main space
  *
  * The app never needs root: it only writes into its own data dir, which the
- * root daemon polls.
+ * root daemon polls. Anything the daemon does (adopting the config, mirroring
+ * it for SystemUI) is reported back through "secondspace.state" in this same
+ * directory, so "saved" only means saved once the router has actually seen it.
  */
 public class MainActivity extends Activity {
+
+    /** How long to give the daemon before its silence counts as a warning. */
+    private static final long HANDSHAKE_MS = 1500L;
 
     private EditText pin1;
     private EditText pin2;
@@ -87,9 +95,9 @@ public class MainActivity extends Activity {
         hint.setPadding(0, pad / 2, 0, pad);
         root.addView(hint);
 
-        pin1 = pinField();
+        pin1 = pinField("New Space 2 PIN (" + Config.MIN_LEN + "-" + Config.MAX_LEN + " digits)");
         root.addView(pin1);
-        pin2 = pinField();
+        pin2 = pinField("Space 2 PIN again");
         root.addView(pin2);
 
         TextView mainHint = new TextView(this);
@@ -98,11 +106,9 @@ public class MainActivity extends Activity {
         mainHint.setPadding(0, pad, 0, pad / 2);
         root.addView(mainHint);
 
-        main1 = pinField();
-        main1.setHint("Main PIN (optional)");
+        main1 = pinField("Main PIN (optional)");
         root.addView(main1);
-        main2 = pinField();
-        main2.setHint("Main PIN again");
+        main2 = pinField("Main PIN again");
         root.addView(main2);
 
         Button save = new Button(this);
@@ -120,10 +126,7 @@ public class MainActivity extends Activity {
         clear.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                File f = new File(getDataDir(), "secondspace.cfg");
-                boolean ok = f.delete();
-                request("reload", ok ? "Space 2 PIN removed." : "No PIN was set.");
-                refreshStatus();
+                forgetPin();
             }
         });
         root.addView(clear);
@@ -131,10 +134,10 @@ public class MainActivity extends Activity {
         refreshStatus();
     }
 
-    private EditText pinField() {
+    private EditText pinField(String hintText) {
         EditText e = new EditText(this);
         e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        e.setHint("PIN (" + Config.MIN_LEN + "-" + Config.MAX_LEN + " digits)");
+        e.setHint(hintText);
         e.setGravity(Gravity.CENTER);
         e.setTextColor(Color.WHITE);
         return e;
@@ -143,7 +146,7 @@ public class MainActivity extends Activity {
     private void savePin() {
         String a = pin1.getText().toString().trim();
         String b = pin2.getText().toString().trim();
-        if (a.length() < Config.MIN_LEN || a.length() > Config.MAX_LEN) {
+        if (!Config.isValidPin(a)) {
             toast("PIN must be " + Config.MIN_LEN + "-" + Config.MAX_LEN + " digits");
             return;
         }
@@ -154,7 +157,7 @@ public class MainActivity extends Activity {
         String m = main1.getText().toString().trim();
         String m2 = main2.getText().toString().trim();
         if (!m.isEmpty()) {
-            if (m.length() < Config.MIN_LEN || m.length() > Config.MAX_LEN) {
+            if (!Config.isValidPin(m)) {
                 toast("Main PIN must be " + Config.MIN_LEN + "-" + Config.MAX_LEN + " digits");
                 return;
             }
@@ -183,11 +186,45 @@ public class MainActivity extends Activity {
             pin2.setText("");
             main1.setText("");
             main2.setText("");
-            request("reload", "Space 2 PIN saved.");
-            refreshStatus();
+            request("reload", "Space 2 PIN saved\u2026");
+            awaitDaemon("Space 2 PIN saved.", true);
         } catch (Throwable t) {
             toast("Could not save: " + t);
         }
+    }
+
+    /**
+     * Deleting the local file is not enough: the daemon keeps the canonical copy
+     * and SystemUI's mirror. Ask it to delete all of them, and only claim the PIN
+     * is gone once the state file says the router has no config.
+     */
+    private void forgetPin() {
+        File f = new File(getDataDir(), "secondspace.cfg");
+        boolean existed = f.delete();
+        request("clearpin", existed ? "Removing the Space 2 PIN\u2026" : "No PIN was set.");
+        awaitDaemon("Space 2 PIN removed.", false);
+        refreshStatus();
+    }
+
+    /** Read the daemon's published state, then report success or a warning. */
+    private void awaitDaemon(final String success, final boolean expectPresent) {
+        final Handler h = new Handler(Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                refreshStatus();
+                String cfg = stateValue("cfg");
+                if ("present".equals(cfg) == expectPresent) {
+                    toast(success);
+                } else if (cfg == null) {
+                    toast("Saved in the app, but the root daemon is not reporting. "
+                            + "Is the module installed, enabled and running?");
+                } else {
+                    toast("The root daemon has not applied the change yet "
+                            + "(cfg=" + cfg + "). Try again in a moment.");
+                }
+            }
+        }, HANDSHAKE_MS);
     }
 
     private void request(String command, String toastMessage) {
@@ -206,12 +243,60 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * A value from the daemon's state file, or null when the daemon has never
+     * written one (module missing / not running yet).
+     */
+    private String stateValue(String key) {
+        File f = new File(getDataDir(), "secondspace.state");
+        if (!f.isFile()) {
+            return null;
+        }
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(f);
+            byte[] buf = new byte[512];
+            int n = in.read(buf);
+            if (n <= 0) {
+                return null;
+            }
+            for (String line : new String(buf, 0, n, "UTF-8").split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq > 0 && key.equals(line.substring(0, eq).trim())) {
+                    return line.substring(eq + 1).trim();
+                }
+            }
+        } catch (Throwable ignored) {
+            // treat as "no state"
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                    // nothing to do
+                }
+            }
+        }
+        return null;
+    }
+
     private void refreshStatus() {
         Config cfg = Config.load(new File(getDataDir(), "secondspace.cfg"));
+        String daemonCfg = stateValue("cfg");
+        String space = stateValue("space");
+        String router;
+        if (daemonCfg == null) {
+            router = "root daemon not reporting (module off?)";
+        } else if ("present".equals(daemonCfg)) {
+            router = "ready";
+        } else {
+            router = "running, no PIN active";
+        }
         status.setText("Space: " + spaceId()
-                + "   |   Space 2 PIN: " + (cfg == null ? "not set" : "set")
-                + "   |   Main PIN: "
-                + (cfg != null && cfg.hasMain() ? "set" : "not set"));
+                + (space == null ? "" : "   |   Space 2 user: " + space)
+                + "\nSpace 2 PIN: " + (cfg == null ? "not set" : "set")
+                + "   |   Main PIN: " + (cfg != null && cfg.hasMain() ? "set" : "not set")
+                + "\nRouter: " + router);
     }
 
     private void toast(String message) {

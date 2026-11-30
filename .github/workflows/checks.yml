@@ -22,6 +22,23 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile tools/zipmod.py && echo "ok  tools/zipmod.py"
 
+      - name: ShellCheck (errors only)
+        run: |
+          set -e
+          command -v shellcheck >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y shellcheck)
+          shellcheck -s sh   -S error module/*.sh module/bin/*
+          shellcheck -s bash -S error tools/*.sh
+          echo "shellcheck ok"
+
+      - name: No signing keys committed
+        run: |
+          # A tracked keystore lets anyone sign an APK Android accepts as an update.
+          if git ls-files | grep -E '\.(jks|keystore)$'; then
+            echo "signing keys must never be committed" >&2
+            exit 1
+          fi
+          echo "no signing keys tracked"
+
       - name: Module layout
         run: |
           set -e
@@ -42,6 +59,18 @@ jobs:
           # The daemon must discover the space's id; only the historical default may appear.
           if grep -n 'switch-user 10' module/bin/ssd; then
             echo "daemon must not switch to a hardcoded user 10" >&2
+            exit 1
+          fi
+          # A switch request may only name user 0 or the discovered space.
+          grep -q 'rejected request' module/bin/ssd
+          echo "ok"
+
+      - name: Never delete a user the module did not create
+        run: |
+          # uninstall.sh must gate deletion on the ownership marker, never on discovery.
+          grep -q 'owned' module/uninstall.sh
+          if grep -q 'sort -n | head -1' module/uninstall.sh; then
+            echo "uninstall must not guess which user is the space" >&2
             exit 1
           fi
           echo "ok"

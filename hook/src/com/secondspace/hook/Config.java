@@ -38,6 +38,19 @@ public final class Config {
     public static final int MIN_LEN = 4;
     public static final int MAX_LEN = 12;
 
+    /**
+     * Bounds for anything read off disk. A config is written by the companion
+     * app, but the lock screen must not trust it: the iteration count goes
+     * straight into PBKDF2 inside SystemUI, so an absurd value is a cheap way to
+     * make the keypad unresponsive.
+     */
+    private static final int MAX_FILE_BYTES = 4096;
+    private static final int MIN_ITERATIONS = 50000;
+    private static final int MAX_ITERATIONS = 1000000;
+    private static final int SALT_MIN = 16;
+    private static final int SALT_MAX = 64;
+    private static final int HASH_LEN = 32; // 256-bit PBKDF2 output
+
     private static final String NONE = "-";
 
     private final int iterations;
@@ -76,30 +89,93 @@ public final class Config {
         if (!f.isFile()) {
             throw new IOException("not a file");
         }
+        long size = f.length();
+        if (size <= 0 || size > MAX_FILE_BYTES) {
+            throw new IOException("implausible size " + size);
+        }
         String raw = read(f).trim();
         String[] p = raw.split(":");
         try {
+            Config cfg;
             if (p.length == 4 && "v1".equals(p[0])) {
                 // Legacy: space PIN only.
-                return new Config(Integer.parseInt(p[1]),
+                cfg = new Config(parseIterations(p[1]),
                         Base64.decode(p[2], Base64.NO_WRAP),
                         Base64.decode(p[3], Base64.NO_WRAP),
                         null, null);
-            }
-            if (p.length == 6 && "v3".equals(p[0])) {
+            } else if (p.length == 6 && "v3".equals(p[0])) {
                 byte[] ms = NONE.equals(p[4]) ? null : Base64.decode(p[4], Base64.NO_WRAP);
                 byte[] mh = NONE.equals(p[5]) ? null : Base64.decode(p[5], Base64.NO_WRAP);
-                return new Config(Integer.parseInt(p[1]),
+                cfg = new Config(parseIterations(p[1]),
                         Base64.decode(p[2], Base64.NO_WRAP),
                         Base64.decode(p[3], Base64.NO_WRAP),
                         ms, mh);
+            } else {
+                throw new IOException("unexpected content (" + raw.length() + " chars)");
             }
-            throw new IOException("unexpected content (" + raw.length() + " chars)");
+            cfg.validate();
+            return cfg;
         } catch (IOException e) {
             throw e;
         } catch (Throwable t) {
             throw new IOException("bad payload: " + t);
         }
+    }
+
+    private static int parseIterations(String s) throws IOException {
+        int n;
+        try {
+            n = Integer.parseInt(s.trim());
+        } catch (NumberFormatException e) {
+            throw new IOException("iteration count is not a number");
+        }
+        if (n < MIN_ITERATIONS || n > MAX_ITERATIONS) {
+            throw new IOException("iteration count out of range: " + n);
+        }
+        return n;
+    }
+
+    /** Reject any config whose fields are not exactly what this class writes. */
+    private void validate() throws IOException {
+        if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
+            throw new IOException("iteration count out of range: " + iterations);
+        }
+        checkBlob("space salt", spaceSalt, SALT_MIN, SALT_MAX);
+        checkBlob("space hash", spaceHash, HASH_LEN, HASH_LEN);
+        if ((mainSalt == null) != (mainHash == null)) {
+            throw new IOException("main PIN half stored");
+        }
+        if (mainSalt != null) {
+            checkBlob("main salt", mainSalt, SALT_MIN, SALT_MAX);
+            checkBlob("main hash", mainHash, HASH_LEN, HASH_LEN);
+        }
+    }
+
+    private static void checkBlob(String what, byte[] b, int min, int max) throws IOException {
+        if (b == null) {
+            throw new IOException(what + " missing");
+        }
+        if (b.length < min || b.length > max) {
+            throw new IOException(what + " is " + b.length + " bytes");
+        }
+    }
+
+    /** PINs are digits only, and short: enforce both before deriving. */
+    public static boolean isValidPin(String pin) {
+        if (pin == null) {
+            return false;
+        }
+        int n = pin.length();
+        if (n < MIN_LEN || n > MAX_LEN) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            char c = pin.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Builds a fresh config; {@code mainPin} may be null. */
@@ -149,7 +225,7 @@ public final class Config {
     }
 
     private static boolean matches(String pin, byte[] salt, byte[] hash, int iterations) {
-        if (pin == null || pin.isEmpty() || salt == null || hash == null) {
+        if (!isValidPin(pin) || salt == null || hash == null) {
             return false;
         }
         try {
@@ -210,6 +286,9 @@ public final class Config {
             int n;
             while ((n = in.read(buf)) > 0) {
                 bos.write(buf, 0, n);
+                if (bos.size() > MAX_FILE_BYTES) {
+                    throw new IOException("config larger than " + MAX_FILE_BYTES + " bytes");
+                }
             }
             return new String(bos.toByteArray(), "UTF-8");
         } finally {

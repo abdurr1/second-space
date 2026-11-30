@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds dist/SecondSpace-v1.0.apk using only the Android build-tools and a JDK.
+# Builds dist/SecondSpace-v<versionName>.apk (versionName from the manifest) using
+# only the Android build-tools and a JDK.
 # (javac + d8 + aapt2 + zipalign + apksigner -- no Gradle, no network.)
 #
 # Run from Git Bash on Windows:  bash tools/build.sh
@@ -50,6 +51,11 @@ export PATH="$JDK/bin:$PATH"
 PLATFORM_DIR="$SDK/platforms/android-36"
 [ -f "$PLATFORM_DIR/android.jar" ] || PLATFORM_DIR="$(ls -d "$SDK"/platforms/android-*/ 2>/dev/null | sort -V | tail -1)"
 [ -f "$PLATFORM_DIR/android.jar" ] || { echo "No android.jar under $SDK/platforms" >&2; exit 1; }
+# Output name follows the manifest's versionName: SecondSpace-v1.7.0.apk
+VERSION=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' hook/AndroidManifest.xml | head -1)
+[ -n "$VERSION" ] || { echo "no versionName in hook/AndroidManifest.xml" >&2; exit 1; }
+APK="$ROOT/dist/SecondSpace-v$VERSION.apk"
+
 ANDROID_JAR_WIN="$(cygpath -w "$PLATFORM_DIR/android.jar")"
 
 for f in "$BT/aapt2.exe" "$BT/d8.bat" "$BT/zipalign.exe" "$BT/apksigner.bat"; do
@@ -82,15 +88,50 @@ echo "[5/7] packaging + aligning"
 "$BT/zipalign.exe" -p -f 4 build/base.apk build/aligned.apk
 
 echo "[6/7] signing"
-if [ ! -f hook/secondspace.jks ]; then
-  "$JDK/bin/keytool.exe" -genkeypair -keystore hook/secondspace.jks \
-    -storepass android -keypass android -alias secondspace \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Second Space, O=SecondSpace" >/dev/null 2>&1
+# The signing key is NEVER in the repository (a committed keystore lets anyone
+# sign an APK Android accepts as an update). Keep it outside the tree, or in
+# hook/ -- that path is gitignored. Values come from hook/signing.properties or
+# from SS_KEYSTORE / SS_STOREPASS / SS_KEYPASS / SS_KEYALIAS.
+SIGN_PROPS="$ROOT/hook/signing.properties"
+if [ -f "$SIGN_PROPS" ]; then
+  # shellcheck disable=SC1090
+  . "$SIGN_PROPS"
 fi
-"$BT/apksigner.bat" sign --ks hook/secondspace.jks --ks-pass pass:android \
-  --key-pass pass:android --out dist/SecondSpace-v1.0.apk build/aligned.apk
+KEYSTORE=${SS_KEYSTORE:-${keystore:-hook/secondspace.jks}}
+STOREPASS=${SS_STOREPASS:-${storepass:-}}
+KEYPASS=${SS_KEYPASS:-${keypass:-$STOREPASS}}
+KEYALIAS=${SS_KEYALIAS:-${alias:-secondspace}}
+
+if [ ! -f "$KEYSTORE" ]; then
+  if [ "${SS_NEW_KEY:-0}" = "1" ]; then
+    echo "generating a NEW signing key at $KEYSTORE (installs will not be"
+    echo "upgrades of an APK signed with a different key)"
+    "$JDK/bin/keytool.exe" -genkeypair -keystore "$KEYSTORE" \
+      -storepass "${STOREPASS:-android}" -keypass "${KEYPASS:-android}" \
+      -alias "$KEYALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=Second Space, O=SecondSpace"
+    STOREPASS=${STOREPASS:-android}
+    KEYPASS=${KEYPASS:-android}
+  else
+    cat >&2 <<EOF
+No signing key at $KEYSTORE.
+
+The key is deliberately not in the repository. Either:
+  * copy your existing hook/secondspace.jks here (keeps upgrade compatibility), or
+  * create hook/signing.properties with:
+        keystore=hook/secondspace.jks
+        storepass=<your password>
+        keypass=<your password>
+        alias=secondspace
+  * or run once with SS_NEW_KEY=1 to generate a brand new key.
+EOF
+    exit 1
+  fi
+fi
+[ -n "$STOREPASS" ] || { echo "No signing password: set storepass in hook/signing.properties or SS_STOREPASS." >&2; exit 1; }
+"$BT/apksigner.bat" sign --ks "$KEYSTORE" --ks-pass "pass:$STOREPASS" \
+  --ks-key-alias "$KEYALIAS" --key-pass "pass:$KEYPASS" --out "$APK" build/aligned.apk
 
 echo "[7/7] verifying"
-"$BT/apksigner.bat" verify --print-certs dist/SecondSpace-v1.0.apk
-echo "built: $ROOT/dist/SecondSpace-v1.0.apk"
+"$BT/apksigner.bat" verify --print-certs "$APK"
+echo "built: $APK"
