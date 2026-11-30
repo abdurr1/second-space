@@ -1,0 +1,31 @@
+# Build output
+build/
+ktmp/
+*.class
+*.dex
+*.idsig
+*.apk.idsig
+*.log
+__pycache__/
+*.pyc
+
+# Bundled toolchain — reinstallable, hundreds of MB
+tools/sdk/
+tools/cache/
+
+# Local agent/workspace metadata
+.freebuff/
+.cloud-attachments/
+
+# Superseded module builds; the current zip lives in dist/
+dist/secondspace-v1.0.zip
+dist/secondspace-v1.1.zip
+dist/secondspace-v1.2.zip
+dist/secondspace-v1.3.zip
+dist/secondspace-v1.4.zip
+dist/secondspace-v1.5.zip
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,252 @@
+#!/system/bin/sh
+# Second Space router daemon (runs as root, started by service.sh).
+#
+# Responsibilities:
+#   * discover which Android user is "Space 2" (its id is NOT guaranteed to be
+#     10: creating a user from Settings hands out the next free id),
+#   * adopt the PBKDF2 config written by the companion app,
+#   * mirror that config where each user's SystemUI can read it,
+#   * consume switch requests dropped by the lock-screen hook / the app
+#     and perform the actual user switch.
+#
+# Nothing here ever sees a PIN in plaintext: the hook verifies it inside
+# SystemUI and only a switch command reaches this daemon.
+
+CONF=/data/adb/secondspace
+LOG="$CONF/ssd.log"
+# Mirror readable without root, so `adb shell cat` can show daemon state.
+MIRROR=/data/local/tmp/secondspace-ssd.log
+HOOK_CFG="$CONF/hook.cfg"
+SPACE_ID_FILE="$CONF/space.id"
+
+SYS0_DIR=/data/user_de/0/com.android.systemui
+SYS0_CFG="$SYS0_DIR/secondspace.cfg"
+SYS0_REQ="$SYS0_DIR/secondspace.request"
+
+# Companion app data dirs. getDataDir() is credential-encrypted storage
+# (/data/user/0/...) for a normal app, but device-encrypted storage
+# (/data/user_de/0/...) when the app is direct-boot aware -- so look in both
+# instead of betting on one.
+APP0_DIRS="/data/user/0/com.secondspace.hook /data/user_de/0/com.secondspace.hook"
+APP10_DIRS="/data/user/10/com.secondspace.hook /data/user_de/10/com.secondspace.hook"
+
+mkdir -p "$CONF"
+chmod 0700 "$CONF"
+
+log() {
+  msg="$(date '+%m-%d %H:%M:%S') $*"
+  echo "$msg" >> "$LOG"
+  echo "$msg" >> "$MIRROR" 2>/dev/null
+  chmod 0644 "$MIRROR" 2>/dev/null
+}
+
+# Space 2's user id. Reuses a cached value while that user still exists, else
+# picks the lowest secondary user that is neither the main user (0) nor Secure
+# Folder (150).
+space_id() {
+  if [ -f "$SPACE_ID_FILE" ]; then
+    cached=$(cat "$SPACE_ID_FILE" 2>/dev/null | tr -cd '0-9')
+    if [ -n "$cached" ] && pm list users 2>/dev/null | grep -q "UserInfo{$cached:"; then
+      echo "$cached"
+      return 0
+    fi
+  fi
+  id=$(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p' \
+        | grep -v -x -e 0 -e 150 | sort -n | head -1)
+  if [ -n "$id" ]; then
+    echo "$id" > "$SPACE_ID_FILE"
+    chmod 0600 "$SPACE_ID_FILE"
+    log "space user discovered: $id"
+    echo "$id"
+    return 0
+  fi
+  return 1
+}
+
+# Single instance. The pid file survives reboots, and after one the recorded
+# pid usually belongs to some unrelated process, which used to make the daemon
+# refuse to start -- so only trust it when the command line is really this one.
+if [ -f "$CONF/ssd.pid" ]; then
+  old=$(cat "$CONF/ssd.pid" 2>/dev/null)
+  if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
+    if tr -d '\0' < "/proc/$old/cmdline" 2>/dev/null | grep -q 'secondspace/bin/ssd'; then
+      log "already running as $old, exiting"
+      exit 0
+    fi
+    log "ignoring stale pid $old (pid was reused by another process)"
+  fi
+fi
+echo $$ > "$CONF/ssd.pid"
+chmod 0600 "$CONF/ssd.pid"
+
+SPACE=$(space_id)
+log "daemon start (pid $$) user=$(am get-current-user 2>/dev/null) space=${SPACE:-none} config=$( [ -f "$HOOK_CFG" ] && echo present || echo absent )"
+log "paths: cfg0=$SYS0_CFG cfg_space=/data/user_de/${SPACE:-?}/com.android.systemui/secondspace.cfg"
+
+# Switching to a user that is not running yet takes far longer than the 3 s this
+# used to allow: the cold switch to Space 2 was seen still reporting user 0 after
+# 4 s (and a following "FAILED" in the log) while the switch itself went through
+# later. So wait for it properly, and retry the request once if it stalls.
+switch_user() {
+  target="$1"
+  cur=$(am get-current-user 2>/dev/null)
+  if [ "$cur" = "$target" ]; then
+    log "switch $target: already current"
+    CURRENT="$target"
+    return 0
+  fi
+  try=0
+  while [ "$try" -lt 3 ]; do
+    try=$((try + 1))
+    log "switch $cur -> $target (try $try)"
+    am switch-user "$target" >/dev/null 2>&1
+    waited=0
+    now="$cur"
+    while [ "$waited" -lt 20 ]; do
+      sleep 1
+      waited=$((waited + 1))
+      now=$(am get-current-user 2>/dev/null)
+      [ "$now" = "$target" ] && break
+    done
+    if [ "$now" = "$target" ]; then
+      CURRENT="$target"
+      # A space without its own credential lands on a swipe keyguard; dismiss it.
+      wm dismiss-keyguard >/dev/null 2>&1
+      sleep 1
+      wm dismiss-keyguard >/dev/null 2>&1
+      log "switch $target: ok after ${waited}s"
+      return 0
+    fi
+    log "switch $target: still on $now after ${waited}s, retrying"
+  done
+  log "switch $target: FAILED (current=$now)"
+  return 1
+}
+
+adopt_config() {
+  src="$1"
+  [ -f "$src" ] || return 0
+  if cmp -s "$src" "$HOOK_CFG" 2>/dev/null; then
+    return 0
+  fi
+  cp -f "$src" "$HOOK_CFG" && chmod 0600 "$HOOK_CFG"
+  log "adopted config from $src"
+}
+
+adopt_all() {
+  for d in $APP0_DIRS; do
+    adopt_config "$d/secondspace.cfg"
+  done
+  for d in $APP10_DIRS; do
+    adopt_config "$d/secondspace.cfg"
+  done
+  if [ -n "$SPACE" ] && [ "$SPACE" != "10" ]; then
+    for d in "/data/user/$SPACE/com.secondspace.hook" "/data/user_de/$SPACE/com.secondspace.hook"; do
+      adopt_config "$d/secondspace.cfg"
+    done
+  fi
+}
+
+mirror_one() {
+  dir="$1"
+  dst="$2"
+  idfile="$(dirname "$dst")/secondspace.space"
+  [ -f "$HOOK_CFG" ] || return 0
+  [ -d "$dir" ] || return 0
+
+  # The mirror must belong to whoever owns SystemUI's data dir -- on One UI 8
+  # SystemUI runs as its own uid (10053 for user 0, 1010053 for user 10), NOT as
+  # uid 1000. Handing it a 0600 file owned by 1000 is unreadable to it: f.isFile()
+  # still answers true (no owner check for stat), so the hook happily reports
+  # cfg=true while every PIN attempt reads nothing. Take the owner from the
+  # directory itself instead of guessing.
+  owner_uid=$(stat -c %u "$dir" 2>/dev/null)
+  owner_gid=$(stat -c %g "$dir" 2>/dev/null)
+
+  cur_uid=$(stat -c %u "$dst" 2>/dev/null)
+  if cmp -s "$HOOK_CFG" "$dst" 2>/dev/null && [ "$cur_uid" = "$owner_uid" ] \
+     && [ "$(cat "$idfile" 2>/dev/null)" = "$SPACE" ]; then
+    mirror_current "$dst" "$owner_uid" "$owner_gid"
+    return 0
+  fi
+
+  cp -f "$HOOK_CFG" "$dst" || return 1
+  # Tell the hook which user id is Space 2, so it never has to assume 10.
+  echo "$SPACE" > "$idfile" 2>/dev/null
+  if [ -n "$owner_uid" ] && [ -n "$owner_gid" ]; then
+    chown "$owner_uid:$owner_gid" "$dst" "$idfile" 2>/dev/null
+  fi
+  chmod 0600 "$dst" "$idfile" 2>/dev/null
+  # A root-written file carries the su/magisk label, which SystemUI cannot read
+  # under SELinux. Relabel it to match its directory so the hook can open it.
+  restorecon "$dst" "$idfile" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$dst" "$idfile" 2>/dev/null
+  mirror_current "$dst" "$owner_uid" "$owner_gid"
+  log "config mirrored to $dst owner=$(stat -c %u:%g "$dst" 2>/dev/null) mode=$(stat -c %a "$dst" 2>/dev/null) space=$SPACE current=$CURRENT"
+}
+
+# Publish which user the system is really on. One UI keeps the previous user's
+# keyguard window on screen after a switch, so the hook cannot trust its own
+# process uid to decide whether a PIN means "go to Space 2" or "come back".
+mirror_current() {
+  dst="$(dirname "$1")/secondspace.current"
+  [ -n "$CURRENT" ] || return 0
+  [ "$(cat "$dst" 2>/dev/null)" = "$CURRENT" ] \
+    && [ "$(stat -c %u "$dst" 2>/dev/null)" = "$2" ] && return 0
+  echo "$CURRENT" > "$dst" 2>/dev/null || return 0
+  if [ -n "$2" ] && [ -n "$3" ]; then
+    chown "$2:$3" "$dst" 2>/dev/null
+  fi
+  chmod 0600 "$dst" 2>/dev/null
+  restorecon "$dst" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$dst" 2>/dev/null
+}
+
+mirror_config() {
+  mirror_one "$SYS0_DIR" "$SYS0_CFG"
+  [ -n "$SPACE" ] && mirror_one "/data/user_de/$SPACE/com.android.systemui" \
+                            "/data/user_de/$SPACE/com.android.systemui/secondspace.cfg"
+}
+
+consume() {
+  req="$1"
+  [ -f "$req" ] || return 0
+  cmd=$(cat "$req" 2>/dev/null | tr -d ' \r\n\t')
+  rm -f "$req" 2>/dev/null
+  case "$cmd" in
+    enter0)  switch_user 0 ;;
+    enter[0-9]*) switch_user "${cmd#enter}" ;;
+    reload)  adopt_all; mirror_config ;;
+    "")      : ;;
+    *)       log "unknown request '$cmd' from $req" ;;
+  esac
+}
+
+CURRENT=$(am get-current-user 2>/dev/null)
+log "current user at start: $CURRENT"
+
+while true; do
+  if [ -z "$SPACE" ] || ! pm list users 2>/dev/null | grep -q "UserInfo{$SPACE:"; then
+    SPACE=$(space_id)
+  fi
+  # `am` is a fresh app_process every call, so ask only every ~2 s (10 ticks).
+  tick=$(( ${tick:-0} + 1 ))
+  if [ $((tick % 10)) -eq 0 ]; then
+    cur=$(am get-current-user 2>/dev/null)
+    if [ -n "$cur" ] && [ "$cur" != "$CURRENT" ]; then
+      log "current user changed $CURRENT -> $cur"
+      CURRENT="$cur"
+    fi
+  fi
+  adopt_all
+  mirror_config
+  consume "$SYS0_REQ"
+  [ -n "$SPACE" ] && consume "/data/user_de/$SPACE/com.android.systemui/secondspace.request"
+  for d in $APP10_DIRS; do
+    consume "$d/secondspace.request"
+  done
+  if [ -n "$SPACE" ] && [ "$SPACE" != "10" ]; then
+    for d in "/data/user/$SPACE/com.secondspace.hook" "/data/user_de/$SPACE/com.secondspace.hook"; do
+      consume "$d/secondspace.request"
+    done
+  fi
+  sleep 0.2
+done

@@ -1,0 +1,63 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  scripts-and-packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax
+        run: |
+          set -e
+          for f in tools/*.sh module/*.sh module/bin/*; do
+            sh -n "$f" 2>/dev/null || bash -n "$f"
+            echo "ok  $f"
+          done
+
+      - name: Python syntax
+        run: python3 -m py_compile tools/zipmod.py && echo "ok  tools/zipmod.py"
+
+      - name: Module layout
+        run: |
+          set -e
+          for f in module/module.prop \
+                   module/META-INF/com/google/android/update-binary \
+                   module/META-INF/com/google/android/updater-script \
+                   module/customize.sh module/service.sh module/post-fs-data.sh \
+                   module/uninstall.sh module/bin/ssd module/bin/ssctl; do
+            test -f "$f" || { echo "missing: $f" >&2; exit 1; }
+          done
+          grep -q '^id=secondspace$' module/module.prop
+          grep -q '^version=' module/module.prop
+          grep -q '^versionCode=' module/module.prop
+          echo "module layout ok"
+
+      - name: No hardcoded space user id in the daemon
+        run: |
+          # The daemon must discover the space's id; only the historical default may appear.
+          if grep -n 'switch-user 10' module/bin/ssd; then
+            echo "daemon must not switch to a hardcoded user 10" >&2
+            exit 1
+          fi
+          echo "ok"
+
+      - name: Build module zip
+        run: |
+          python3 tools/zipmod.py
+          python3 - <<'PY'
+          import zipfile, glob
+          z = sorted(glob.glob("dist/secondspace-v*.zip"))[-1]
+          with zipfile.ZipFile(z) as f:
+              names = f.namelist()
+              assert f.testzip() is None
+          required = ["module.prop", "service.sh", "bin/ssd", "bin/ssctl",
+                      "META-INF/com/google/android/update-binary"]
+          missing = [r for r in required if r not in names]
+          assert not missing, missing
+          print(f"{z}: {len(names)} entries, ok")
+          PY

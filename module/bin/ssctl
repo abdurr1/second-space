@@ -1,0 +1,107 @@
+#!/system/bin/sh
+# ssctl - Second Space control CLI (run as root: su -c ssctl ...)
+#
+#   status              show user state, config state, daemon state
+#   init                create Space 2 (user 10) if missing and prepare it
+#   switch <0|10>       switch space now
+#   enter10 | enter0    ask the daemon to switch (same path the keyguard uses)
+#   reset-pin           forget the Space 2 PIN
+#   log [lines]         show daemon log
+#   adopt               force config adoption/mirroring
+
+CONF=/data/adb/secondspace
+LOG="$CONF/ssd.log"
+HOOK_CFG="$CONF/hook.cfg"
+SYS0_CFG=/data/user_de/0/com.android.systemui/secondspace.cfg
+APP0_DIR=/data/user_de/0/com.secondspace.hook
+SPACE_UID=10
+
+say() { echo "$1"; }
+
+cfg_hash() {
+  [ -f "$HOOK_CFG" ] || { say "no"; return; }
+  say "$(cut -d: -f1-2 "$HOOK_CFG" 2>/dev/null)..."
+}
+
+daemon_ready() {
+  pid=$(cat "$CONF/ssd.pid" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && say "running (pid $pid)" || say "not running"
+}
+
+ensure_user() {
+  if pm list users 2>/dev/null | grep -q "UserInfo{$SPACE_UID:"; then
+    say "Space 2 (user $SPACE_UID) exists"
+    return 0
+  fi
+  say "creating Space 2 (user $SPACE_UID)..."
+  pm create-user --uid $SPACE_UID SecondSpace 2>&1 || pm create-user SecondSpace 2>&1
+}
+
+prepare_space2() {
+  # Space 2 relies on the lock-screen router as its gate, so the user itself is
+  # intentionally credential-free: switching lands straight on its launcher.
+  cur=$(am get-current-user 2>/dev/null)
+  if [ "$cur" != "$SPACE_UID" ]; then
+    say "switching to user $SPACE_UID to inspect its credential"
+    am switch-user $SPACE_UID >/dev/null 2>&1
+    sleep 4
+  fi
+  if [ "$(am get-current-user 2>/dev/null)" = "$SPACE_UID" ]; then
+    if [ "$(locksettings get-disabled 2>/dev/null)" != "true" ]; then
+      say "clearing any credential on Space 2 (old credential required)"
+      locksettings clear 2>&1 | head -2
+      locksettings set-disabled true 2>&1 | head -1
+    fi
+    say "space 2 credential-free: $(locksettings get-disabled 2>/dev/null)"
+  else
+    say "WARN: could not enter user $SPACE_UID to prepare it"
+  fi
+  if [ "$cur" != "$SPACE_UID" ]; then
+    am switch-user "$cur" >/dev/null 2>&1
+    sleep 3
+  fi
+}
+
+case "$1" in
+  status)
+    say "current user : $(am get-current-user 2>/dev/null)"
+    say "users        :"; pm list users 2>/dev/null | tr -d '\t'
+    say "space2 pinned: $( [ -n "$(pidof com.secondspace.hook 2>/dev/null)" ] && say app || say unknown )"
+    say "config       : $(cfg_hash)"
+    say "systemui cfg : $( [ -f "$SYS0_CFG" ] && say present || say missing )"
+    say "daemon       : $(daemon_ready)"
+    ;;
+  init)
+    ensure_user
+    prepare_space2
+    say "done. Set the Space 2 PIN from the Second Space app."
+    ;;
+  switch)
+    case "$2" in
+      0|10) am switch-user "$2" && say "switched to $2" ;;
+      *) say "usage: ssctl switch <0|10>" ;;
+    esac
+    ;;
+  enter10|enter0)
+    d=/data/user_de/0/com.secondspace.hook
+    mkdir -p "$d" 2>/dev/null
+    echo "$1" > "$d/secondspace.request" 2>/dev/null
+    say "request sent: $1"
+    ;;
+  reset-pin)
+    rm -f "$HOOK_CFG" "$SYS0_CFG" "$APP0_DIR/secondspace.cfg"
+    say "Space 2 PIN forgotten; set a new one in the app."
+    ;;
+  adopt)
+    [ -f "$APP0_DIR/secondspace.cfg" ] && cp -f "$APP0_DIR/secondspace.cfg" "$HOOK_CFG" && chmod 0600 "$HOOK_CFG"
+    [ -f "$HOOK_CFG" ] && cp -f "$HOOK_CFG" "$SYS0_CFG" && chown system:system "$SYS0_CFG" && chmod 0600 "$SYS0_CFG"
+    say "config adopted: $(cfg_hash)"
+    ;;
+  log)
+    n=${2:-40}
+    tail -n "$n" "$LOG" 2>/dev/null
+    ;;
+  *)
+    sed -n '2,16p' "$0"
+    ;;
+esac

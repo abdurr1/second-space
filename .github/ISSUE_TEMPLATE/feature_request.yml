@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest an improvement or a new One UI version to support
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      placeholder: On my S23 the keyguard class is named differently, so the hook reports hooked=0.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Proposed change
+      description: Keep in mind the project rules — no Gradle, no hardcoded user ids, PINs never leave SystemUI.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device / firmware this matters for (if relevant)
+      placeholder: SM-S918B / Android 16 / One UI 8
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

@@ -1,0 +1,74 @@
+name: Bug report
+description: Something does not route, switch, or install
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Never paste real PINs** or identifying data.
+        Please attach `adb logcat -d -s SecondSpace` and
+        `tail -40 /data/local/tmp/secondspace-ssd.log` if you can.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what actually happened.
+      placeholder: Locked the phone, typed the main PIN inside Space 2. Expected to land in the main space; stayed on Space 2's keyguard.
+    validations:
+      required: true
+  - type: dropdown
+    id: direction
+    attributes:
+      label: Which direction failed?
+      options:
+        - Main lock screen → Space 2 (space PIN)
+        - Space 2 lock screen → main space (main PIN)
+        - Both
+        - Not a routing problem (install / daemon / build)
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device and firmware
+      placeholder: SM-S901B / BP2A.250605.031.A3.S901BXXSNGZD7 / Android 16 / One UI 8
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Module version, APK version, KernelSU Next, Zygisk Next, Vector.
+      placeholder: module v1.6, APK 1.0, KernelSU Next 3.3.0, Zygisk Next 1.x, Vector 2.2
+    validations:
+      required: true
+  - type: input
+    id: spaceid
+    attributes:
+      label: Space 2 user id
+      description: From `ssctl status` (it is not always 10).
+      placeholder: "11"
+  - type: textarea
+    id: hooklog
+    attributes:
+      label: Hook log
+      description: "`adb logcat -d -s SecondSpace` — PINs removed."
+      render: text
+  - type: textarea
+    id: ssdlog
+    attributes:
+      label: Daemon log
+      description: "`tail -40 /data/local/tmp/secondspace-ssd.log`"
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I rebooted after flashing the module.
+          required: true
+        - label: Vector shows the module enabled with System UI in scope.
+          required: true
+        - label: I read docs/TROUBLESHOOTING.md first.
+          required: true
