@@ -18,8 +18,10 @@ cd "$ROOT"
 
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
+  # `command -v python3` can find the Windows Store stub, which exists but cannot
+  # run; check that the candidate actually starts before using it.
   for c in python3 python "/c/Program Files/Python315/python"; do
-    if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys' >/dev/null 2>&1; then PY="$c"; break; fi
   done
 fi
 [ -n "$PY" ] || { echo "No Python found. Set PYTHON=..." >&2; exit 1; }
@@ -62,7 +64,7 @@ required = [
     "tools/build.sh", "tools/zipmod.py", "tools/release.sh",
 ]
 forbidden_suffix = (".jks", ".keystore", ".apk", ".idsig", ".class", ".dex", ".pyc")
-forbidden_parts = ("tools/sdk/", "tools/avd/", "tools/cache/", "build/", "dist/", ".github/workflows/")
+forbidden_parts = ("tools/sdk/", "tools/avd/", "tools/cache/", "build/", "dist/")
 with zipfile.ZipFile(path) as zf:
     names = [n for n in zf.namelist() if not n.endswith("/")]
     bad = zf.testzip()

@@ -13,8 +13,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
+  # `command -v python3` can find the Windows Store stub, which cannot run.
   for c in python3 python "/c/Program Files/Python315/python"; do
-    if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys' >/dev/null 2>&1; then PY="$c"; break; fi
   done
 fi
 [ -n "$PY" ] || { echo "No Python found. Set PYTHON=... to a Python 3 binary." >&2; exit 1; }
