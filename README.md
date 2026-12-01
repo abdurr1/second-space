@@ -12,7 +12,7 @@
   ![License](https://img.shields.io/badge/license-MIT-blue)
   ![PRs](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
-  <sub>Verified end-to-end on a Galaxy S22 (SM-S901B), Android 16, One UI 8 — both directions.</sub>
+  <sub>Verified end-to-end on a Galaxy S22 (SM-S901B) whose device identity is spoofed to a Galaxy S21 Ultra (SM-G998B) under the UN1CA ROM, Android 16, One UI 8 — both directions.</sub>
 </div>
 
 ---
@@ -116,7 +116,7 @@ Full details, file formats, SELinux quirks and the failed approaches are in
 
 | Requirement | Notes |
 | --- | --- |
-| Samsung device on One UI | Developed and verified on **SM-S901B, Android 16, One UI 8 (`BP2A.250605.031.A3.S901BXXSNGZD7`)**. Other One UI versions may work — the hook tries a list of keyguard classes and uses whichever exists. |
+| Samsung device on One UI | Developed and verified on **SM-S901B (Galaxy S22), Android 16, One UI 8 (`BP2A.250605.031.A3.S901BXXSNGZD7`)**. The test unit's device identity is spoofed to a Galaxy S21 Ultra (`SM-G998B`) under the UN1CA ROM, so the build/fingerprint reported to apps is the S21 Ultra one while the hardware is the S22. Other One UI versions may work — the hook tries a list of keyguard classes and uses whichever exists. |
 | Root | KernelSU Next v3.3.0 used here; Magisk should work for the module part. Root must be usable by modules/zygote, not just by an app. |
 | Zygisk | Zygisk Next (or built-in Zygisk). |
 | Xposed | **Vector** (LSPosed fork) v2.2+. Scope: `com.android.systemui`. |
@@ -359,7 +359,7 @@ returning via the app, reboot boot guard, space re-creation after a wipe (with a
 
 | Device | One UI | Status |
 | --- | --- | --- |
-| Galaxy S22 `SM-S901B` | 8 | **Tested** (Android 16, KernelSU Next, Zygisk Next, Vector 2.2) |
+| Galaxy S22 `SM-S901B` (device identity spoofed to S21 Ultra / UN1CA ROM) | 8 | **Tested** (Android 16, KernelSU Next, Zygisk Next, Vector 2.2) |
 | Galaxy S22 Ultra | 8 | Untested |
 | Galaxy S23 / S24 / S25 | 8 | Untested |
 
