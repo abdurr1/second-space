@@ -9,6 +9,8 @@
   ![Hook](https://img.shields.io/badge/hook-Vector%20%2F%20LSPosed-6E4AFF)
   ![Root](https://img.shields.io/badge/root-KernelSU%20Next-4B9CD3)
   ![Status](https://img.shields.io/badge/status-working%20on%20SM--S901B-success)
+  ![Release](https://img.shields.io/github/v/release/abdurr1/second-space?label=latest%20release)
+  ![Downloads](https://img.shields.io/github/downloads/abdurr1/second-space/total?label=downloads)
   ![License](https://img.shields.io/badge/license-MIT-blue)
   ![PRs](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
