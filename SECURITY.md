@@ -37,6 +37,18 @@ Include:
 Expect an acknowledgement within a week. Fixes are released as a new module zip; there are no CVE
 processes or bounties here.
 
+## Signing key
+
+Release APKs are signed with a key that is **not** in this repository, not in the source archive and
+not in release notes. Anyone holding that key can sign an APK Android accepts as an update.
+
+If a release ever has to be signed with a different key, Android refuses to install it over the old
+app. The user has to uninstall the app first, which deletes the app's data directory and with it the
+app-side copy of the config; the module's canonical copy in `/data/adb/secondspace` and the SystemUI
+mirrors are re-adopted on the next save, so opening the app and saving the PINs again restores
+routing. A key rotation is therefore a deliberate, announced step with a reinstall instruction --
+never something a build script does silently.
+
 ## Things that are known and accepted
 
 - Root is required, and root can do anything the module can.

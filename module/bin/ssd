@@ -4,7 +4,8 @@
 # Responsibilities:
 #   * know which Android user is "Space 2" -- ONLY from an id this module
 #     created ($CONF/owned) or one the owner explicitly adopted
-#     ($CONF/space.id, written by `ssctl adopt`). It never guesses at a user.
+#     ($CONF/space.id, written by `ssctl adopt`). It never guesses at a user,
+#     and if the two records disagree it refuses to route at all.
 #   * adopt the PBKDF2 config written by the companion app -- from ONE
 #     authoritative source: the main user's copy of the app,
 #   * mirror that config where each user's SystemUI can read it,
@@ -47,36 +48,167 @@ MAX_CFG_BYTES=4096
 ACK_NAME=secondspace.ack
 HOOK_HEARTBEAT=secondspace.hook
 
+# The hook version this module expects. A heartbeat written by an older app
+# build must not count as "loaded": the two sides talk over files whose format
+# changes with the release, so a silent mismatch would look like a working
+# router that ignores every PIN.
+MODDIR=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
+HOOK_VERSION=$(sed -n 's/^version=v\{0,1\}//p' "$MODDIR/module.prop" 2>/dev/null | head -1 | tr -cd '0-9.')
+[ -n "$HOOK_VERSION" ] || HOOK_VERSION=1.9.0
+
+# Identity of this boot. A heartbeat file survives reboots; the boot id does
+# not, which is how a leftover file is told apart from a live hook.
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -cd '0-9a-f')
+LOCK="$CONF/ssd.lock"
+
+if [ -L "$CONF" ]; then
+  echo "secondspace: refusing to run, $CONF is a symlink" >&2
+  exit 1
+fi
 mkdir -p "$CONF"
 chmod 0700 "$CONF"
 
 log() {
   msg="$(date '+%m-%d %H:%M:%S') $*"
   echo "$msg" >> "$LOG"
+  # /data/local/tmp is shell-owned; a planted symlink there must not become a
+  # root append target, so drop the link instead of following it.
+  [ -L "$MIRROR" ] && rm -f "$MIRROR" 2>/dev/null
   echo "$msg" >> "$MIRROR" 2>/dev/null
   chmod 0644 "$MIRROR" 2>/dev/null
 }
 
-# Space 2's user id, or failure. There is deliberately NO discovery fallback:
-# picking "the lowest secondary user" could hand somebody's own profile (work
-# profile, guest, private space) to the router and -- worse -- let `ssctl init`
-# strip its lock credential. The id must come from a marker this module wrote.
-space_id() {
-  for f in "$OWNED_FILE" "$SPACE_ID_FILE"; do
-    [ -f "$f" ] || continue
-    id=$(cat "$f" 2>/dev/null | tr -cd '0-9')
-    [ -n "$id" ] || continue
-    if pm list users 2>/dev/null | grep -q "UserInfo{$id:"; then
-      MISSING_ID=""
-      echo "$id"
-      return 0
+# True when $1 is this daemon: alive AND its command line really is ssd. The
+# pid file outlives reboots, and by the time it is read that number usually
+# belongs to an unrelated process -- killing or trusting it would be wrong.
+is_daemon() {
+  [ -n "$1" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)
+  case "$cmd" in
+    *"secondspace/ssd "|*"secondspace/bin/ssd "|*"./ssd "|"ssd ") return 0 ;;
+  esac
+  return 1
+}
+
+# --- writing into directories owned by other uids ---------------------------
+# Root writes state, acks and mirrors into SystemUI's data dir and into the
+# companion app's. Both are owned by other uids; the app's is even writable by
+# that app. A symlink planted at a destination name would otherwise turn a
+# harmless write into "root overwrites an arbitrary file" (or, for the config,
+# into copying a root-only file somewhere readable). So every write creates a
+# fresh temp file in the same, validated directory and is renamed over the
+# destination name: rename(2) replaces the name, it never follows the link.
+
+# Only plain (non-symlink) directories this module is supposed to write into.
+safe_dir() {
+  [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  real=$(readlink -f "$1" 2>/dev/null)
+  [ -n "$real" ] || return 1
+  case "$real" in
+    /data/user_de/[0-9]*/com.android.systemui) return 0 ;;
+    /data/user_de/[0-9]*/com.secondspace.hook) return 0 ;;
+    /data/user/[0-9]*/com.secondspace.hook) return 0 ;;
+    /data/data/com.android.systemui) return 0 ;;
+    /data/data/com.secondspace.hook) return 0 ;;
+  esac
+  return 1
+}
+
+# Echo a temp path next to $1, or fail without touching anything.
+safe_tmp() {
+  _w_dst="$1"
+  _w_dir=$(dirname "$_w_dst")
+  case "$(basename "$_w_dst")" in
+    secondspace.*) ;;
+    *) log "refusing to write unexpected file name: $_w_dst"; return 1 ;;
+  esac
+  safe_dir "$_w_dir" || { log "refusing to write into $_w_dir (not a module data dir)"; return 1; }
+  if [ -L "$_w_dst" ]; then
+    log "removing symlink planted at $_w_dst"
+    rm -f "$_w_dst" || return 1
+  fi
+  _w_tmp="$_w_dir/secondspace.tmp.$$"
+  rm -f "$_w_tmp" 2>/dev/null
+  echo "$_w_tmp"
+}
+
+# Give the temp file the directory's owner (SystemUI's or the app's uid) and a
+# private mode, relabel it, then replace the destination name.
+place_tmp() {
+  _p_tmp="$1"
+  _p_dst="$2"
+  _p_dir=$(dirname "$_p_dst")
+  _p_owner=$(stat -c %u:%g "$_p_dir" 2>/dev/null)
+  [ -n "$_p_owner" ] && chown "$_p_owner" "$_p_tmp" 2>/dev/null
+  chmod 0600 "$_p_tmp" 2>/dev/null
+  # A root-written file carries the su/magisk label, which SystemUI cannot read
+  # under SELinux. Relabel it to match its directory.
+  restorecon "$_p_tmp" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$_p_tmp" 2>/dev/null
+  [ -L "$_p_dst" ] && rm -f "$_p_dst" 2>/dev/null
+  mv -f "$_p_tmp" "$_p_dst" 2>/dev/null || { rm -f "$_p_tmp" 2>/dev/null; return 1; }
+  return 0
+}
+
+# stdin -> $1
+place_body() {
+  _b_dst="$1"
+  _b_tmp=$(safe_tmp "$_b_dst") || return 1
+  ( umask 077; cat > "$_b_tmp" ) || { rm -f "$_b_tmp"; return 1; }
+  place_tmp "$_b_tmp" "$_b_dst"
+}
+
+# $2 -> $1
+place_copy() {
+  _c_dst="$1"
+  _c_src="$2"
+  _c_tmp=$(safe_tmp "$_c_dst") || return 1
+  cp -f "$_c_src" "$_c_tmp" || { rm -f "$_c_tmp"; return 1; }
+  place_tmp "$_c_tmp" "$_c_dst"
+}
+
+# A recorded user id, or empty. Symlinks are refused: these files are read by
+# root and decide which profile gets switched to.
+read_id() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  tr -cd '0-9' < "$1" 2>/dev/null | cut -c1-6
+}
+
+user_exists() {
+  [ -n "$1" ] || return 1
+  pm list users 2>/dev/null | grep -q "UserInfo{$1:"
+}
+
+# Resolve Space 2 into $SPACE. No discovery fallback: picking "the lowest
+# secondary user" could hand somebody's own profile (work profile, guest,
+# private space) to the router. `owned` (created by the module) and `space.id`
+# (explicit adoption) must agree; when they do not, routing stays off.
+refresh_space() {
+  r_owned=$(read_id "$OWNED_FILE")
+  r_declared=$(read_id "$SPACE_ID_FILE")
+  SPACE=""
+  CONFLICT=""
+  if [ -n "$r_owned" ] && [ -n "$r_declared" ] && [ "$r_owned" != "$r_declared" ]; then
+    CONFLICT="$r_owned/$r_declared"
+    if [ "${SAID_CONFLICT:-}" != "$CONFLICT" ]; then
+      log "CONFLICT: owned=$r_owned but space.id=$r_declared; routing is off until one is chosen (ssctl adopt <id>)"
+      SAID_CONFLICT="$CONFLICT"
     fi
-    # Say it once, not every 200 ms for the rest of the boot.
-    if [ "${MISSING_ID:-}" != "$id" ]; then
-      log "space id $id is recorded in $f but that user no longer exists"
-      MISSING_ID="$id"
-    fi
-  done
+    return 1
+  fi
+  SAID_CONFLICT=""
+  r_id="${r_owned:-$r_declared}"
+  [ -n "$r_id" ] || return 1
+  if user_exists "$r_id"; then
+    SPACE="$r_id"
+    MISSING_ID=""
+    return 0
+  fi
+  # Say it once, not every 200 ms for the rest of the boot.
+  if [ "${MISSING_ID:-}" != "$r_id" ]; then
+    log "space id $r_id is recorded in $OWNED_FILE/$SPACE_ID_FILE but that user no longer exists"
+    MISSING_ID="$r_id"
+  fi
   return 1
 }
 
@@ -95,25 +227,60 @@ space_app_dirs() {
   echo "/data/user_de/$SPACE/com.secondspace.hook /data/user/$SPACE/com.secondspace.hook"
 }
 
-# Single instance. The pid file survives reboots, and after one the recorded
-# pid usually belongs to some unrelated process, which used to make the daemon
-# refuse to start -- so only trust it when the command line is really this one.
-if [ -f "$CONF/ssd.pid" ]; then
-  old=$(cat "$CONF/ssd.pid" 2>/dev/null)
-  if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
-    if tr -d '\0' < "/proc/$old/cmdline" 2>/dev/null | grep -q '/ssd'; then
-      log "already running as $old, exiting"
-      exit 0
+# --- single instance --------------------------------------------------------
+# mkdir is atomic, so two copies started together cannot both win; the loser
+# checks whether the recorded holder is really a live daemon before giving up.
+# A lock left behind by a reboot or a crash is removed only after that check.
+claim_lock() {
+  n=0
+  while [ "$n" -lt 5 ]; do
+    n=$((n + 1))
+    if mkdir "$LOCK" 2>/dev/null; then
+      echo $$ > "$LOCK/pid" 2>/dev/null
+      return 0
     fi
-    log "ignoring stale pid $old (pid was reused by another process)"
+    holder=$(cat "$LOCK/pid" 2>/dev/null | tr -cd '0-9')
+    if [ -n "$holder" ] && is_daemon "$holder"; then
+      return 1
+    fi
+    if [ -z "$holder" ]; then
+      sleep 1
+      continue
+    fi
+    log "removing stale daemon lock (holder $holder is not ssd)"
+    rm -rf "$LOCK" 2>/dev/null
+  done
+  return 1
+}
+
+cleanup() {
+  [ -d "$LOCK" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK" 2>/dev/null
+  [ "$(cat "$CONF/ssd.pid" 2>/dev/null)" = "$$" ] && rm -f "$CONF/ssd.pid" 2>/dev/null
+}
+
+if [ -f "$CONF/ssd.pid" ]; then
+  old=$(cat "$CONF/ssd.pid" 2>/dev/null | tr -cd '0-9')
+  if [ -n "$old" ] && [ "$old" != "$$" ] && is_daemon "$old"; then
+    log "already running as $old, exiting"
+    exit 0
   fi
+  [ -n "$old" ] && log "ignoring stale pid $old (not this daemon)"
 fi
+
+if ! claim_lock; then
+  log "another instance holds $LOCK; exiting"
+  exit 0
+fi
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
 echo $$ > "$CONF/ssd.pid"
 chmod 0600 "$CONF/ssd.pid"
 
-SPACE=$(space_id)
-log "daemon start (pid $$) user=$(am get-current-user 2>/dev/null) space=${SPACE:-none} config=$( [ -f "$HOOK_CFG" ] && echo present || echo absent )"
-if [ -z "$SPACE" ]; then
+refresh_space
+log "daemon start (pid $$, boot $BOOT_ID) user=$(am get-current-user 2>/dev/null) space=${SPACE:-none} conflict=${CONFLICT:-none} hook-version=$HOOK_VERSION config=$( [ -f "$HOOK_CFG" ] && echo present || echo absent )"
+if [ -n "${CONFLICT:-}" ]; then
+  log "routing disabled: the module's ownership records disagree"
+elif [ -z "$SPACE" ]; then
   log "no Space 2 user configured; routing is off (create one with 'ssctl init' or adopt an existing user with 'ssctl adopt <id>')"
 fi
 
@@ -164,9 +331,23 @@ newest_app_cfg() {
   best=""
   for d in $APP0_DIRS; do
     f="$d/secondspace.cfg"
-    [ -f "$f" ] || continue
+    # A symlink here is not a config: root would copy whatever it points at
+    # into a mirror the app can read.
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
     size=$(stat -c %s "$f" 2>/dev/null)
     [ -n "$size" ] && [ "$size" -le "$MAX_CFG_BYTES" ] || continue
+    # The file must really live in this app's directory, not somewhere it is
+    # linking to.
+    real=$(readlink -f "$f" 2>/dev/null)
+    case "$real" in
+      /data/user_de/*/com.secondspace.hook/secondspace.cfg) ;;
+      /data/user/*/com.secondspace.hook/secondspace.cfg) ;;
+      /data/data/com.secondspace.hook/secondspace.cfg) ;;
+      *) log "refusing config source $f (resolves to $real)"; continue ;;
+    esac
+    # And it must have been written by the uid that owns that directory.
+    [ "$(stat -c %u "$f" 2>/dev/null)" = "$(stat -c %u "$d" 2>/dev/null)" ] \
+      || { log "refusing config $f (owner does not match $d)"; continue; }
     if [ -z "$best" ] || [ "$f" -nt "$best" ]; then
       best="$f"
     fi
@@ -221,17 +402,90 @@ clear_pin() {
 # dir it lives in (the uid SystemUI runs as).
 mirror_ok() {
   [ -f "$HOOK_CFG" ] || return 1
-  [ -f "$2" ] || return 1
+  [ -f "$2" ] && [ ! -L "$2" ] || return 1
   cmp -s "$HOOK_CFG" "$2" || return 1
   [ "$(stat -c %u "$2" 2>/dev/null)" = "$(stat -c %u "$1" 2>/dev/null)" ] || return 1
 }
 
+# True only when a heartbeat was written by THIS boot's hook, running as the
+# user that owns the directory, at the version this module ships. A file left
+# over from a previous boot, from another user or from an older app must not
+# count: the hook is what decides whether a PIN routes.
+heartbeat_ok() {
+  HB_REASON=""
+  HB_DIR=""
+  hb_dir="$1"
+  hb_want="$2"
+  hb="$hb_dir/$HOOK_HEARTBEAT"
+  [ -f "$hb" ] && [ ! -L "$hb" ] || return 1
+
+  hb_ver=$(sed -n 's/^version=//p' "$hb" 2>/dev/null | head -1 | tr -cd '0-9.')
+  hb_user=$(sed -n 's/^user=//p' "$hb" 2>/dev/null | head -1 | tr -cd '0-9')
+  hb_boot=$(sed -n 's/^boot=//p' "$hb" 2>/dev/null | head -1 | tr -cd '0-9a-f')
+  hb_at=$(sed -n 's/^at=//p' "$hb" 2>/dev/null | head -1 | tr -cd '0-9')
+  hb_up=$(sed -n 's/^uptime=//p' "$hb" 2>/dev/null | head -1 | tr -cd '0-9')
+
+  if [ "$hb_ver" != "$HOOK_VERSION" ]; then
+    HB_REASON="hook version ${hb_ver:-unknown}, module expects $HOOK_VERSION (update the companion app)"
+    HB_DIR="$hb_dir"
+    return 1
+  fi
+  if [ "$hb_user" != "$hb_want" ]; then
+    HB_REASON="heartbeat says user ${hb_user:-?}, expected $hb_want"
+    HB_DIR="$hb_dir"
+    return 1
+  fi
+  # Same boot: the kernel's boot id is authoritative; uptime is the fallback
+  # when either side could not read it. A leftover file fails both.
+  if [ -n "$BOOT_ID" ] && [ -n "$hb_boot" ]; then
+    if [ "$hb_boot" != "$BOOT_ID" ]; then
+      HB_REASON="heartbeat was written before this boot"
+      HB_DIR="$hb_dir"
+      return 1
+    fi
+  else
+    now_up=$(cut -d. -f1 /proc/uptime 2>/dev/null | tr -cd '0-9')
+    now_up=${now_up:-0}
+    hb_up_s=$(( ${hb_up:-0} / 1000 ))
+    diff=$((hb_up_s - now_up))
+    [ "$diff" -lt 0 ] && diff=$((0 - diff))
+    if [ "$now_up" -gt 5 ] && [ "$diff" -gt 90 ]; then
+      HB_REASON="heartbeat uptime ${hb_up_s}s does not match this boot (${now_up}s)"
+      HB_DIR="$hb_dir"
+      return 1
+    fi
+  fi
+  case "$hb_at" in
+    ''|*[!0-9]*)
+      HB_REASON="heartbeat has no timestamp"
+      HB_DIR="$hb_dir"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 # True when the hook has announced itself from at least one SystemUI process.
 hook_loaded() {
-  [ -f "$SYS0_DIR/$HOOK_HEARTBEAT" ] && return 0
+  heartbeat_ok "$SYS0_DIR" 0 && return 0
   sd=$(space_sys_dir)
-  [ -n "$sd" ] && [ -f "$sd/$HOOK_HEARTBEAT" ] && return 0
+  [ -n "$sd" ] && heartbeat_ok "$sd" "$SPACE" && return 0
   return 1
+}
+
+# loaded | stale (a file exists but is not from this boot/hook/user) | missing
+hook_state() {
+  hook_loaded && { echo loaded; return 0; }
+  if [ -f "$SYS0_DIR/$HOOK_HEARTBEAT" ]; then
+    echo stale
+    return 0
+  fi
+  sd=$(space_sys_dir)
+  if [ -n "$sd" ] && [ -f "$sd/$HOOK_HEARTBEAT" ]; then
+    echo stale
+    return 0
+  fi
+  echo missing
 }
 
 # Publish a small, app-readable status file next to the app's own data, so the
@@ -251,11 +505,16 @@ publish_state() {
     mirror_ok "$sd" "$sd/secondspace.cfg" && sysspace=ok
   fi
 
-  hook=unknown
-  hook_loaded && hook=loaded
+  hook=$(hook_state)
+  if [ -n "${HB_REASON:-}" ] && [ "$HB_REASON" != "${SAID_HB:-}" ]; then
+    log "ignoring hook heartbeat in ${HB_DIR:-?}: $HB_REASON"
+    SAID_HB="$HB_REASON"
+  fi
 
   # route=ready is the only value that means "a PIN typed now will route".
-  if [ "$cfg" != "present" ]; then
+  if [ -n "${CONFLICT:-}" ]; then
+    route=conflict
+  elif [ "$cfg" != "present" ]; then
     route=off
   elif [ -z "$SPACE" ]; then
     route=no-space
@@ -279,30 +538,26 @@ daemon=$$"
     [ -d "$d" ] || continue
     f="$d/secondspace.state"
     [ "$(cat "$f" 2>/dev/null)" = "$body" ] && continue
-    echo "$body" > "$f" 2>/dev/null || continue
-    owner=$(stat -c %u:%g "$d" 2>/dev/null)
-    [ -n "$owner" ] && chown "$owner" "$f" 2>/dev/null
-    chmod 0600 "$f" 2>/dev/null
-    restorecon "$f" 2>/dev/null
+    printf '%s\n' "$body" | place_body "$f" || continue
   done
 }
 
 mirror_one() {
-  dir="$1"
-  dst="$2"
-  idfile="$(dirname "$dst")/secondspace.space"
+  m_dir="$1"
+  m_dst="$2"
+  m_idfile="$(dirname "$m_dst")/secondspace.space"
 
   # No config means no routing: remove any stale mirror so a forgotten PIN
   # really stops working (the hook then falls through to stock verification).
   if [ ! -f "$HOOK_CFG" ]; then
-    if [ -e "$dst" ]; then
-      rm -f "$dst" "$idfile" 2>/dev/null
+    if [ -e "$m_dst" ] || [ -L "$m_dst" ]; then
+      rm -f "$m_dst" "$m_idfile" 2>/dev/null
       CHANGED=1
-      log "mirror removed: $dst"
+      log "mirror removed: $m_dst"
     fi
     return 0
   fi
-  [ -d "$dir" ] || return 0
+  [ -d "$m_dir" ] || return 0
 
   # The mirror must belong to whoever owns SystemUI's data dir -- on One UI 8
   # SystemUI runs as its own uid (10053 for user 0, 1010053 for user 11), NOT as
@@ -310,29 +565,22 @@ mirror_one() {
   # still answers true (no owner check for stat), so the hook happily reports
   # cfg=true while every PIN attempt reads nothing. Take the owner from the
   # directory itself instead of guessing.
-  owner_uid=$(stat -c %u "$dir" 2>/dev/null)
-  owner_gid=$(stat -c %g "$dir" 2>/dev/null)
+  owner_uid=$(stat -c %u "$m_dir" 2>/dev/null)
+  owner_gid=$(stat -c %g "$m_dir" 2>/dev/null)
 
-  cur_uid=$(stat -c %u "$dst" 2>/dev/null)
-  if cmp -s "$HOOK_CFG" "$dst" 2>/dev/null && [ "$cur_uid" = "$owner_uid" ] \
-     && [ "$(cat "$idfile" 2>/dev/null)" = "$SPACE" ]; then
-    mirror_current "$dst" "$owner_uid" "$owner_gid"
+  cur_uid=$(stat -c %u "$m_dst" 2>/dev/null)
+  if cmp -s "$HOOK_CFG" "$m_dst" 2>/dev/null && [ "$cur_uid" = "$owner_uid" ] \
+     && [ "$(cat "$m_idfile" 2>/dev/null)" = "$SPACE" ]; then
+    mirror_current "$m_dst" "$owner_uid" "$owner_gid"
     return 0
   fi
 
-  cp -f "$HOOK_CFG" "$dst" || return 1
+  place_copy "$m_dst" "$HOOK_CFG" || return 1
   # Tell the hook which user id is Space 2, so it never has to assume 10.
-  echo "$SPACE" > "$idfile" 2>/dev/null
-  if [ -n "$owner_uid" ] && [ -n "$owner_gid" ]; then
-    chown "$owner_uid:$owner_gid" "$dst" "$idfile" 2>/dev/null
-  fi
-  chmod 0600 "$dst" "$idfile" 2>/dev/null
-  # A root-written file carries the su/magisk label, which SystemUI cannot read
-  # under SELinux. Relabel it to match its directory so the hook can open it.
-  restorecon "$dst" "$idfile" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$dst" "$idfile" 2>/dev/null
-  mirror_current "$dst" "$owner_uid" "$owner_gid"
+  printf '%s\n' "$SPACE" | place_body "$m_idfile" 2>/dev/null
+  mirror_current "$m_dst" "$owner_uid" "$owner_gid"
   CHANGED=1
-  log "config mirrored to $dst owner=$(stat -c %u:%g "$dst" 2>/dev/null) mode=$(stat -c %a "$dst" 2>/dev/null) space=$SPACE current=$CURRENT"
+  log "config mirrored to $m_dst owner=$(stat -c %u:%g "$m_dst" 2>/dev/null) mode=$(stat -c %a "$m_dst" 2>/dev/null) space=$SPACE current=$CURRENT"
 }
 
 # Publish which user the system is really on. One UI keeps the previous user's
@@ -341,16 +589,14 @@ mirror_one() {
 mirror_current() {
   # Deliberately not named `dst`: shell functions share variables, and reusing
   # mirror_one's `dst` made its "config mirrored to ..." log name the wrong file.
-  curfile="$(dirname "$1")/secondspace.current"
+  mc_dst="$1"
+  mc_uid="$2"
+  mc_gid="$3"
+  curfile="$(dirname "$mc_dst")/secondspace.current"
   [ -n "$CURRENT" ] || return 0
   [ "$(cat "$curfile" 2>/dev/null)" = "$CURRENT" ] \
-    && [ "$(stat -c %u "$curfile" 2>/dev/null)" = "$2" ] && return 0
-  echo "$CURRENT" > "$curfile" 2>/dev/null || return 0
-  if [ -n "$2" ] && [ -n "$3" ]; then
-    chown "$2:$3" "$curfile" 2>/dev/null
-  fi
-  chmod 0600 "$curfile" 2>/dev/null
-  restorecon "$curfile" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$curfile" 2>/dev/null
+    && [ "$(stat -c %u "$curfile" 2>/dev/null)" = "$mc_uid" ] && return 0
+  printf '%s\n' "$CURRENT" | place_body "$curfile" 2>/dev/null || return 0
   CHANGED=1
 }
 
@@ -369,11 +615,7 @@ ack_write() {
   state="$2"
   nonce="$3"
   f="$dir/$ACK_NAME"
-  printf 'id=%s\nstate=%s\ntime=%s\n' "$nonce" "$state" "$(date +%s)" > "$f" 2>/dev/null || return 0
-  owner=$(stat -c %u:%g "$dir" 2>/dev/null)
-  [ -n "$owner" ] && chown "$owner" "$f" 2>/dev/null
-  chmod 0600 "$f" 2>/dev/null
-  restorecon "$f" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$f" 2>/dev/null
+  printf 'id=%s\nstate=%s\ntime=%s\n' "$nonce" "$state" "$(date +%s)" | place_body "$f" || return 0
 }
 
 # Only the two switches this module actually owns are accepted: the main user,
@@ -398,7 +640,10 @@ consume() {
       case "$target" in
         ''|*[!0-9]*) log "rejected request '$cmd' from $req (not a user id)"; ack_write "$dir" rejected "$nonce"; return 0 ;;
       esac
-      if [ -n "$SPACE" ] && [ "$target" = "$SPACE" ]; then
+      if [ -n "${CONFLICT:-}" ]; then
+        log "rejected '$cmd' from $req (ownership records conflict)"
+        ack_write "$dir" rejected "$nonce"
+      elif [ -n "$SPACE" ] && [ "$target" = "$SPACE" ]; then
         ack_write "$dir" switching "$nonce"
         if switch_user "$SPACE"; then ack_write "$dir" ok "$nonce"; else ack_write "$dir" failed "$nonce"; fi
       else
@@ -427,9 +672,10 @@ log "current user at start: $CURRENT"
 publish_state
 
 while true; do
-  if [ -z "$SPACE" ] || ! pm list users 2>/dev/null | grep -q "UserInfo{$SPACE:"; then
-    SPACE=$(space_id)
-  fi
+  # Re-read the records every tick. They are two tiny files, and caching the id
+  # meant a changed (or newly conflicting) space.id went unnoticed until the
+  # recorded user disappeared -- routing kept using the old user meanwhile.
+  refresh_space
   # `am` is a fresh app_process every call, so ask only every ~2 s (10 ticks).
   tick=$(( ${tick:-0} + 1 ))
   if [ $((tick % 10)) -eq 0 ]; then
@@ -440,11 +686,13 @@ while true; do
     fi
     publish_state
   fi
-  adopt_config
-  mirror_config
-  # Publish as soon as anything changed. The app only waits ~1.5 s for the
-  # handshake while this used to republish every 2 s, so a successful save could
-  # still read the previous "cfg=absent" state and report a false failure.
+  if [ -z "${CONFLICT:-}" ]; then
+    adopt_config
+    mirror_config
+  fi
+  # Publish as soon as anything changed. The app only waits a few seconds for
+  # the handshake while this used to republish every 2 s, so a successful save
+  # could still read the previous "cfg=absent" state and report a false failure.
   if [ "${CHANGED:-0}" = "1" ]; then
     publish_state
     CHANGED=0

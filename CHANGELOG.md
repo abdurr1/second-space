@@ -1,8 +1,78 @@
 # Changelog
 
 All notable changes to this project. The module (`module/module.prop`) and the APK (`AndroidManifest`
-`versionName`) now share one release number, so a release pairs unambiguously: **v1.8.0** is
-`secondspace-v1.8.0.zip` + `SecondSpace-v1.8.0.apk`.
+`versionName`) now share one release number, so a release pairs unambiguously: **v1.9.0** is
+`secondspace-v1.9.0.zip` + `SecondSpace-v1.9.0.apk`.
+
+## [1.9.0] — 2026-12-01
+
+**Hardening release from an external code review.** No new user-facing features: every item below is a
+correctness or safety fix, plus honest release packaging.
+
+### Security
+- **Root no longer writes through symlinks.** Every file the daemon places in SystemUI's or the app's
+  data dir (config mirror, `secondspace.space`, `.current`, `.ack`, `.state`) is written to a fresh
+  temp file in the same, validated directory and renamed over the destination name. Directories must
+  be real (not symlinks) and must resolve to one of the module's known data paths; unexpected file
+  names are refused. The config source is rejected when it resolves outside the app's own data dir or
+  is not owned by that directory's uid -- a symlinked "config" could otherwise make root copy a
+  root-only file into a mirror the app can read.
+- **No default signing password.** `tools/build.sh` no longer falls back to `android` when
+  `SS_NEW_KEY=1`; a key is generated only when a password is supplied.
+- `tools/cache/secondspace.cfg` (a real PIN verifier from emulator testing) is deleted and stays
+  git-ignored. The release source archive is built with `git archive` and checked for signing
+  material, caches, SDK/AVD and build output before checksums are written.
+
+### Fixed
+- **`owned` and `space.id` could disagree and the daemon silently picked one.** Both records are read
+  together now: a conflict turns routing off (`route=conflict`), the daemon logs it once, `ssctl
+  status` shows both values, and `ssctl adopt <id>` refuses unless the id is one of the two records
+  (which is then the explicit choice). Adoption also refuses while a *different*, still existing
+  module-created user holds the `owned` marker, and adoption now drops the ownership marker so
+  uninstall cannot delete a user it adopted.
+- **A leftover hook heartbeat counted as "hook loaded".** The hook writes `version`, `user`, the
+  kernel's `boot_id` and uptime into `secondspace.hook`; the daemon accepts it only when all of them
+  match this boot, this user and the module's shipped version (`hook=stale`, `route=no-hook`
+  otherwise). The hook refreshes the heartbeat at most once a minute while the keyguard is used, and
+  replacement is atomic (temp + rename).
+- **`pm create-user --uid 10` was assumed.** `service.sh`, `ssctl init` and the emulator helpers now
+  take the id the system reports, verify it exists, and never fall back to "first secondary user".
+- **`tools/pushzip.sh` could report success for a corrupt transfer.** It now compares size and
+  SHA-256 on both sides and exits non-zero on any mismatch.
+- **`tools/reset-space2.sh` could delete an adopted profile.** It requires the `owned` marker, refuses
+  conflicting records, and only removes the user that marker names. `tools/deploy.sh` and
+  `tools/state.sh` no longer hardcode user 10.
+- **The daemon singleton could double-start or kill a stranger.** A pid file is only trusted when the
+  process really is `ssd`, and startup claims an atomic `mkdir` lock; a stale lock is removed only
+  after that check. `uninstall.sh` uses the same check before signalling.
+- **Uninstall could delete a user on ambiguous records.** Deletion requires the `owned` marker to name
+  the user both before and after the switch to user 0; conflicting records mean "delete nothing".
+  Adopted users are still never touched.
+
+### Found while re-testing on Android 16 (API 36)
+- **`pm create-user` prints the id unquoted** (`Success: created user id 19`) on current builds.
+  `ssctl init`, `service.sh` and `tools/recreate-space2.sh` only understood the older quoted form,
+  so a freshly created Space 2 was left unrecorded (routing off, and uninstall had no user it could
+  prove it owned). All three now read the id from the "created user" line and verify it against
+  `pm list users`.
+- **The adb helpers never saw the device.** `adb devices` separates the serial and the state with a
+  tab, but every `wait_device` matched a literal space, so `tools/state.sh`, `tools/pushzip.sh`,
+  `tools/reset-space2.sh`, `tools/recreate-space2.sh` and `tools/diag.sh` looped until they gave up.
+  They normalise whitespace and accept either separator now.
+- **The daemon cached the space id for the whole boot.** A changed `space.id` (or a newly conflicting
+  record) was only re-read when the recorded user disappeared, so routing kept using the old user.
+  The records are re-read every tick now; the conflict regression test fails without this fix.
+- **Uninstall gave up on `pm remove-user` too early.** A user whose session is still shutting down
+  refuses removal (reproduced here: the same command succeeded seconds later). The uninstaller
+  retries five times and prints the command's own error when it really fails.
+
+### Changed
+- `ssctl status` shows both ownership records, the hook heartbeat state and the router state;
+  `route=ready` still requires config + both mirrors + a current heartbeat.
+- Release packaging: `tools/release.sh` builds the source archive and `dist/SHA256SUMS`. The APK and
+  module zip remain separate downloads (the source archive excludes `dist/`).
+- Module `v1.9.0`/code 10, APK `1.9.0`/code 4. The heartbeat format changed, so install the new APK
+  together with the new module zip.
 
 ## [1.8.0] — 2026-11-30
 

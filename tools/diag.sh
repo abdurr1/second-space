@@ -8,12 +8,12 @@ export MSYS_NO_PATHCONV=1
 wait_for_device() {
   local i st
   for i in $(seq 1 30); do
-    st=$(timeout 8 adb devices 2>/dev/null | sed -n '2p')
+    st=$(timeout 8 adb devices 2>/dev/null | sed -n '2p' | tr -s '[:space:]' ' ')
     if [ -n "$st" ]; then
       echo "device: $st"
     fi
     case "$st" in
-      *" device") timeout 10 adb shell echo ready >/dev/null 2>&1 && return 0 ;;
+      *" device"*) timeout 10 adb shell echo ready >/dev/null 2>&1 && return 0 ;;
     esac
     sleep 5
   done

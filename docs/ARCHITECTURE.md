@@ -143,10 +143,12 @@ none remain before logging `clear pin: done`.
 
 ## 7. User discovery
 
-`pm create-user --uid 10` is not honoured forever: Android hands out the next free id. After a reset
-this device's space came back as **user 11**, which broke every path that assumed 10.
+`pm create-user` has no `--uid` option: Android assigns the id itself and reports it (AOSP documents
+the assigned id as the result). After a reset this device's space came back as **user 11**, which
+broke every path that assumed 10, so the id is taken from the command's output, checked against
+`pm list users`, and recorded. Nothing creates a user and then guesses which one it was.
 
-Resolution (`space_id()`) — **no discovery fallback**:
+Resolution (`refresh_space()` in the daemon, `space_id()` in the CLI) — **no discovery fallback**:
 
 1. Use `/data/adb/secondspace/owned` if that user still exists — a user the module created.
 2. Otherwise use `/data/adb/secondspace/space.id` if that user still exists — a user the owner

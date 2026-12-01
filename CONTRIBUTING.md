@@ -47,7 +47,7 @@ Before opening a PR:
 ## Testing on device
 
 ```bash
-adb install -r dist/SecondSpace-v1.8.0.apk
+adb install -r dist/SecondSpace-v1.9.0.apk
 adb shell pm install-existing --user 11 com.secondspace.hook
 adb shell tail -f /data/local/tmp/secondspace-ssd.log
 adb logcat -s SecondSpace

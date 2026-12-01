@@ -22,6 +22,18 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile tools/zipmod.py && echo "ok  tools/zipmod.py"
 
+      - name: Versions agree
+        run: |
+          set -e
+          mod=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -1)
+          hook=$(sed -n 's/.*VERSION *= *"\([^"]*\)".*/\1/p' hook/src/com/secondspace/hook/Hook.java | head -1)
+          apk=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' hook/AndroidManifest.xml | head -1)
+          [ -n "$mod" ] && [ "$mod" = "$hook" ] && [ "$mod" = "$apk" ] || {
+            echo "version mismatch: module.prop=$mod Hook=$hook manifest=$apk" >&2
+            exit 1
+          }
+          echo "module, hook and manifest all say $mod"
+
       - name: ShellCheck (errors only)
         run: |
           set -e
@@ -30,14 +42,28 @@ jobs:
           shellcheck -s bash -S error tools/*.sh
           echo "shellcheck ok"
 
-      - name: No signing keys committed
+      - name: No signing keys or secrets committed
         run: |
+          set -e
           # A tracked keystore lets anyone sign an APK Android accepts as an update.
           if git ls-files | grep -E '\.(jks|keystore)$'; then
             echo "signing keys must never be committed" >&2
             exit 1
           fi
-          echo "no signing keys tracked"
+          if git ls-files | grep -E '(^|/)signing\.properties$'; then
+            echo "signing.properties must never be committed" >&2
+            exit 1
+          fi
+          # A PBKDF2 verifier is not harmless configuration.
+          if git ls-files | grep -E '(^|/)secondspace\.cfg$'; then
+            echo "a PIN verifier must never be committed" >&2
+            exit 1
+          fi
+          if git log --all --pretty=format: --name-only | grep -E '\.(jks|keystore)$'; then
+            echo "a signing key exists in history" >&2
+            exit 1
+          fi
+          echo "no signing material or PIN verifier tracked"
 
       - name: Module layout
         run: |
@@ -61,14 +87,22 @@ jobs:
             echo "daemon must not switch to a hardcoded user 10" >&2
             exit 1
           fi
-          # No "lowest secondary user" discovery in the daemon or the CLI: an
-          # existing profile must never be adopted (or prepared) automatically.
-          if grep -n 'sort -n | head -1' module/bin/ssd module/bin/ssctl; then
+          # No "lowest secondary user" discovery: an existing profile must never
+          # be adopted (or prepared) automatically.
+          if grep -n 'sort -n | head -1' module/bin/ssd module/bin/ssctl module/service.sh; then
             echo "the space id must not be guessed from pm list users" >&2
             exit 1
           fi
-          grep -q 'space_id()' module/bin/ssd
+          # pm create-user assigns the id; it has no --uid option.
+          if grep -rn 'create-user --uid' module tools; then
+            echo "pm create-user has no --uid option" >&2
+            exit 1
+          fi
+          grep -q 'refresh_space' module/bin/ssd
           grep -q 'space.id' module/bin/ssctl
+          # Conflicting records must not be resolved silently.
+          grep -q 'CONFLICT' module/bin/ssd
+          grep -q 'R_CONFLICT' module/bin/ssctl
           # A switch request may only name user 0 or the recorded space.
           grep -q 'rejected request' module/bin/ssd
           grep -q 'ack_write' module/bin/ssd
@@ -80,17 +114,51 @@ jobs:
           grep -q 'UNKNOWN_USER' hook/src/com/secondspace/hook/Hook.java
           echo "ok"
 
+      - name: Hook heartbeat is boot-scoped
+        run: |
+          set -e
+          # The hook must publish which boot/user/version it belongs to.
+          for k in version user boot uptime; do
+            grep -q "\"$k=\"" hook/src/com/secondspace/hook/Hook.java || {
+              echo "heartbeat is missing $k=" >&2
+              exit 1
+            }
+          done
+          # ... and the daemon must check every one of them.
+          grep -q 'BOOT_ID' module/bin/ssd
+          grep -q 'HOOK_VERSION' module/bin/ssd
+          grep -q 'heartbeat' module/bin/ssd
+          echo "heartbeat validation present"
+
+      - name: Root writes are symlink-safe
+        run: |
+          set -e
+          grep -q 'safe_dir' module/bin/ssd
+          grep -q 'safe_tmp' module/bin/ssd
+          grep -q '! -L' module/bin/ssd
+          # No default signing password: a key must never be created with one.
+          if grep -n 'STOREPASS:-android\|KEYPASS:-android' tools/build.sh; then
+            echo "build.sh must not default to a well-known signing password" >&2
+            exit 1
+          fi
+          # The transfer check must compare a hash, not just a size.
+          grep -q 'sha256' tools/pushzip.sh
+          echo "ok"
+
       - name: Never delete a user the module did not create
         run: |
           set -e
           # uninstall.sh must gate deletion on the ownership marker, never on discovery.
           grep -q 'owned' module/uninstall.sh
+          grep -q 'is_daemon' module/uninstall.sh
           if grep -q 'sort -n | head -1' module/uninstall.sh; then
             echo "uninstall must not guess which user is the space" >&2
             exit 1
           fi
-          # A stale pid file must not be trusted blindly.
-          grep -Fq '/proc/$pid/cmdline' module/uninstall.sh
+          if grep -n 'pm remove-user' tools/reset-space2.sh; then
+            # Only after the ownership gate.
+            grep -q 'REFUSING' tools/reset-space2.sh
+          fi
           grep -q 'secondspace.ack' module/uninstall.sh
           echo "ok"
 

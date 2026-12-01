@@ -434,6 +434,8 @@ public class MainActivity extends Activity {
             router = "off (no Space 2 user configured)";
         } else if ("no-mirror".equals(route)) {
             router = "config saved, but a System UI mirror is missing";
+        } else if ("conflict".equals(route)) {
+            router = "off (two conflicting Space 2 records; run ssctl adopt <id>)";
         } else if ("no-hook".equals(route)) {
             router = "mirrors installed, but the hook has not loaded "
                     + "(check its LSPosed scope and reboot)";

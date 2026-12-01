@@ -30,20 +30,40 @@ say() { echo "$1"; }
 # sees nothing but "init failed".
 says() { echo "$1" >&2; }
 
-# Same rule as the daemon: only an id this module recorded, never a guess.
-space_id() {
-  for f in "$OWNED_FILE" "$SPACE_ID_FILE"; do
-    [ -f "$f" ] || continue
-    id=$(cat "$f" 2>/dev/null | tr -cd '0-9')
-    [ -n "$id" ] || continue
-    pm list users 2>/dev/null | grep -q "UserInfo{$id:" && { echo "$id"; return 0; }
-  done
-  return 1
+# A recorded id, or empty. Symlinks are refused: root trusts these files.
+read_id() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  tr -cd '0-9' < "$1" 2>/dev/null | cut -c1-6
 }
 
-owned_id() {
-  [ -f "$OWNED_FILE" ] || return 1
-  cat "$OWNED_FILE" 2>/dev/null | tr -cd '0-9'
+owned_id() { read_id "$OWNED_FILE"; }
+declared_id() { read_id "$SPACE_ID_FILE"; }
+
+user_exists() {
+  [ -n "$1" ] && pm list users 2>/dev/null | grep -q "UserInfo{$1:"
+}
+
+# Read both ownership records into R_* globals. `owned` (module-created) and
+# `space.id` (explicit adoption) are separate on purpose, but they must never
+# disagree: when they do, routing is off and the owner has to name the user
+# they actually want.
+read_records() {
+  R_OWNED=$(owned_id)
+  R_DECLARED=$(declared_id)
+  R_CONFLICT=""
+  if [ -n "$R_OWNED" ] && [ -n "$R_DECLARED" ] && [ "$R_OWNED" != "$R_DECLARED" ]; then
+    R_CONFLICT="$R_OWNED/$R_DECLARED"
+  fi
+}
+
+# Same rule as the daemon: only an id this module recorded, never a guess.
+# Returns 2 (with R_CONFLICT set) when the records disagree.
+space_id() {
+  read_records
+  [ -n "$R_CONFLICT" ] && return 2
+  id="${R_OWNED:-$R_DECLARED}"
+  [ -n "$id" ] || return 1
+  echo "$id"
 }
 
 # Any secondary user that exists but is not recorded as ours.
@@ -57,10 +77,21 @@ cfg_hash() {
   say "$(cut -d: -f1-2 "$HOOK_CFG" 2>/dev/null)..."
 }
 
+# True when $1 is really this daemon (pid reuse otherwise makes a stale pid file
+# look alive).
+is_daemon() {
+  [ -n "$1" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)
+  case "$cmd" in
+    *"secondspace/ssd "|*"secondspace/bin/ssd "|*"./ssd "|"ssd ") return 0 ;;
+  esac
+  return 1
+}
+
 daemon_ready() {
-  pid=$(cat "$CONF/ssd.pid" 2>/dev/null)
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
-     && tr -d '\0' < "/proc/$pid/cmdline" 2>/dev/null | grep -q '/ssd'; then
+  pid=$(cat "$CONF/ssd.pid" 2>/dev/null | tr -cd '0-9')
+  if is_daemon "$pid"; then
     say "running (pid $pid)"
   else
     say "not running"
@@ -80,6 +111,15 @@ state_line() {
 # Ask the daemon through a path it actually polls (SystemUI's own data dir),
 # then show what the daemon acknowledged.
 send_request() {
+  # Never create or write through a symlinked directory: this runs as root.
+  if [ -L "$SYS0_DIR" ]; then
+    say "refusing: $SYS0_DIR is a symlink"
+    return 1
+  fi
+  if [ -L "$SYS0_REQ" ]; then
+    say "refusing: $SYS0_REQ is a symlink"
+    return 1
+  fi
   mkdir -p "$SYS0_DIR" 2>/dev/null
   nonce="$(date +%s)-$$"
   echo "$1 $nonce" > "$SYS0_REQ" 2>/dev/null || return 1
@@ -110,6 +150,12 @@ record_space() {
 
 ensure_user() {
   id=$(space_id)
+  rc=$?
+  if [ "$rc" = "2" ]; then
+    says "refusing: the module's records disagree about Space 2 (owned/space.id = $R_CONFLICT)."
+    says "routing is off until you pick one:  ssctl adopt <id>"
+    return 1
+  fi
   if [ -n "$id" ]; then
     says "Space 2 is user $id"
     if [ "$(owned_id 2>/dev/null)" = "$id" ]; then
@@ -134,22 +180,28 @@ ensure_user() {
   fi
 
   says "creating Space 2..."
-  out=$(pm create-user --uid 10 SecondSpace 2>&1) || out=$(pm create-user SecondSpace 2>&1)
+  # `pm create-user` assigns the id itself and reports it; it has no --uid
+  # option (AOSP documents the assigned id as the result). Never assume 10.
+  # Android 16 prints "Success: created user id 19"; older builds quoted it, so
+  # take the number from the "created user" line either way.
+  out=$(pm create-user SecondSpace 2>&1)
   echo "$out" >&2
-  id=$(echo "$out" | sed -n "s/.*'\([0-9][0-9]*\)'.*/\1/p" | head -1)
-  if [ -z "$id" ]; then
-    id=$(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p' \
-      | grep -v -x -e 0 -e 150 | head -1)
+  id=$(printf '%s\n' "$out" | grep -i 'created user' | grep -oE '[0-9]+' | tail -1)
+  case "$id" in
+    ''|0|150)
+      says "could not create the user (no usable id in the output above)"
+      return 1
+      ;;
+  esac
+  if ! user_exists "$id"; then
+    says "create-user reported $id but that user is not in the user list"
+    return 1
   fi
-  if [ -n "$id" ]; then
-    record_space "$id"
-    set_owned "$id"
-    says "created Space 2 as user $id (marked as owned by the module)"
-    echo "$id"
-    return 0
-  fi
-  says "could not create the user"
-  return 1
+  record_space "$id"
+  set_owned "$id"
+  says "created Space 2 as user $id (marked as owned by the module)"
+  echo "$id"
+  return 0
 }
 
 # Space 2 relies on the lock-screen router as its gate, so a user this module
@@ -186,18 +238,22 @@ prepare_space2() {
 }
 
 clear_pin() {
-  id=$(space_id)
+  # With conflicting records, remove the mirrors of both candidates: a forgotten
+  # PIN must not keep working for whichever user the daemon refused to pick.
+  read_records
+  ids="$R_OWNED $R_DECLARED"
+  [ -n "$R_CONFLICT" ] || ids="${R_OWNED:-$R_DECLARED}"
   date +%s > "$CLEARED_AT" 2>/dev/null
   chmod 0600 "$CLEARED_AT" 2>/dev/null
   # Stop the daemon re-adopting a leftover app copy: it ignores any config older
   # than this timestamp.
   rm -f "$HOOK_CFG" "$SYS0_CFG" "$SYS0_DIR/secondspace.space" \
         "$SYS0_DIR/secondspace.hook"
-  if [ -n "$id" ]; then
+  for id in $ids; do
     rm -f "/data/user_de/$id/com.android.systemui/secondspace.cfg" \
           "/data/user_de/$id/com.android.systemui/secondspace.space" \
           "/data/user_de/$id/com.android.systemui/secondspace.hook"
-  fi
+  done
   for d in $APP0_DIRS; do
     rm -f "$d/secondspace.cfg" 2>/dev/null
   done
@@ -218,7 +274,7 @@ adopt_user() {
     say "refusing to adopt user $want"
     return 1
   fi
-  if ! pm list users 2>/dev/null | grep -q "UserInfo{$want:"; then
+  if ! user_exists "$want"; then
     say "no such Android user: $want"
     return 1
   fi
@@ -226,18 +282,76 @@ adopt_user() {
     say "switch to the main user before adopting (the daemon must read user 0's app)"
     return 1
   fi
-  record_space "$want"
+
+  read_records
+  # Conflicting records are resolved only by explicitly naming one of the two,
+  # and the other marker is then dropped -- never silently preferred.
+  if [ -n "$R_CONFLICT" ]; then
+    if [ "$want" = "$R_OWNED" ]; then
+      say "resolving conflicting records (owned=$R_OWNED, space.id=$R_DECLARED) to the module-created user $want"
+    elif [ "$want" = "$R_DECLARED" ]; then
+      # The module-created user would be left behind unmanaged, so it has to go
+      # first (or be chosen instead).
+      if user_exists "$R_OWNED"; then
+        say "refusing: the module created user $R_OWNED and it still exists."
+        say "Space 2 is either that user or user $want, never both."
+        say "  ssctl adopt $R_OWNED        keep the module-created user"
+        say "  (or remove user $R_OWNED in Settings > Accounts and backup > Users)"
+        return 1
+      fi
+      say "resolving conflicting records (owned=$R_OWNED, space.id=$R_DECLARED) to adopted user $want"
+    else
+      say "refusing: the module's records disagree (owned=$R_OWNED, space.id=$R_DECLARED)."
+      say "name one of them to resolve it:"
+      say "  ssctl adopt $R_OWNED"
+      say "  ssctl adopt $R_DECLARED"
+      return 1
+    fi
+  fi
+
+  # A user this module created is not something to quietly walk away from: it
+  # must not stay behind as a second, unmanaged Space 2 candidate.
+  owned=$(owned_id)
+  if [ -n "$owned" ] && [ "$owned" != "$want" ] && user_exists "$owned"; then
+    say "refusing: this module created user $owned, and that user still exists."
+    say "Space 2 is either user $owned or user $want, never both."
+    say "Adopt the module-created user:    ssctl adopt $owned"
+    say "or remove it first (Settings > Accounts and backup > Users)."
+    return 1
+  fi
+
+  if [ "$want" = "$owned" ]; then
+    record_space "$want"
+  else
+    # Adoption means the module does not own this user, so the ownership marker
+    # must not survive and make uninstall delete it later.
+    [ -f "$OWNED_FILE" ] && rm -f "$OWNED_FILE"
+    record_space "$want"
+  fi
   say "adopted existing user $want as Space 2 (explicit)."
   say "its lock credential was NOT changed, and uninstall will not delete it."
   say "Set the Space 2 PIN in the app to start routing."
 }
 
+records_line() {
+  read_records
+  if [ -n "$R_CONFLICT" ]; then
+    say "records      : CONFLICT owned=$R_OWNED space.id=$R_DECLARED (routing off)"
+  else
+    say "records      : owned=${R_OWNED:-none} space.id=${R_DECLARED:-none}"
+  fi
+}
+
 case "$1" in
   status)
     id=$(space_id)
+    rc=$?
     say "current user : $(am get-current-user 2>/dev/null)"
     say "users        :"; pm list users 2>/dev/null | tr -d '\t'
-    if [ -n "$id" ]; then
+    if [ "$rc" = "2" ]; then
+      say "space 2 id   : CONFLICT (owned=$R_OWNED, space.id=$R_DECLARED)"
+      say "               pick one: ssctl adopt $R_OWNED   or   ssctl adopt $R_DECLARED"
+    elif [ -n "$id" ]; then
       if [ "$(owned_id 2>/dev/null)" = "$id" ]; then
         say "space 2 id   : $id (created by the module)"
       else
@@ -246,15 +360,13 @@ case "$1" in
     else
       say "space 2 id   : none (run 'ssctl init' to create one)"
     fi
+    records_line
     say "config       : $(cfg_hash)"
     say "systemui cfg : $( [ -f "$SYS0_CFG" ] && say present || say missing )"
     if [ -n "$id" ]; then
       say "space cfg    : $( [ -f "/data/user_de/$id/com.android.systemui/secondspace.cfg" ] && say present || say missing )"
-      say "hook loaded  : $( [ -f "/data/user_de/$id/com.android.systemui/secondspace.hook" ] \
-          && say yes || { [ -f "$SYS0_DIR/secondspace.hook" ] && say yes || say no; } )"
-    else
-      say "hook loaded  : $( [ -f "$SYS0_DIR/secondspace.hook" ] && say yes || say no )"
     fi
+    say "hook         : $(state_line hook)"
     say "router       : $(state_line route)"
     say "daemon       : $(daemon_ready)"
     ;;
@@ -284,6 +396,10 @@ case "$1" in
     ;;
   switch)
     id=$(space_id)
+    if [ "$?" = "2" ]; then
+      say "refusing: the module's records disagree (owned=$R_OWNED, space.id=$R_DECLARED)"
+      exit 1
+    fi
     case "$2" in
       0) am switch-user 0 && say "switched to 0" ;;
       '') say "usage: ssctl switch <0|${id:-id}>" ;;
@@ -299,6 +415,10 @@ case "$1" in
     ;;
   enter)
     id=$(space_id)
+    if [ "$?" = "2" ]; then
+      say "refusing: the module's records disagree (owned=$R_OWNED, space.id=$R_DECLARED)"
+      exit 1
+    fi
     [ -n "$id" ] || { say "no Space 2 user configured (ssctl init / ssctl adopt <id>)"; exit 1; }
     send_request "enter$id"
     ;;

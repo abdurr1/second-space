@@ -132,17 +132,17 @@ if you prefer adb.
 
 1. **Install the prerequisites** — KernelSU Next, Zygisk Next, Vector. Reboot and confirm root works
    and Vector shows as active.
-2. **Flash the module** — in KernelSU Next: *Modules → Install from storage →* `secondspace-v1.8.0.zip`
+2. **Flash the module** — in KernelSU Next: *Modules → Install from storage →* `secondspace-v1.9.0.zip`
    (from [`dist/`](dist/) or the Releases page). Reboot.
    On first boot the module creates Space 2 if needed, forces the device into user 0, and starts the
    daemon (it restarts itself if it ever dies).
 3. **Enable the hook** — open Vector, enable **Second Space**, and make sure the scope includes
    **System UI** (`com.android.systemui`). The module declares the scope itself, so it is normally
    pre-ticked. Reboot (or restart System UI) so the hook loads.
-4. **Install the companion app** — `dist/SecondSpace-v1.8.0.apk`, in *both* users:
+4. **Install the companion app** — `dist/SecondSpace-v1.9.0.apk`, in *both* users:
 
    ```bash
-   adb install -r dist/SecondSpace-v1.8.0.apk
+   adb install -r dist/SecondSpace-v1.9.0.apk
    adb shell pm install-existing --user 11 com.secondspace.hook   # id from `ssctl status`
    ```
 
@@ -155,7 +155,8 @@ if you prefer adb.
    Save. The line under the buttons then shows `Space: 0 | Space 2 PIN: set | Main PIN: set` and
    a health line. **`Router: ready` is the only value that means a PIN will route**: the daemon
    reports each step separately — config saved, main System UI mirror, Space 2 System UI mirror,
-   and hook loaded (the hook writes `secondspace.hook` when it loads). "Mirrors installed, but the
+   and hook loaded (the hook writes `secondspace.hook` when it loads, and that heartbeat only counts
+   when it names the current boot, the right user and this release's hook version). "Mirrors installed, but the
    hook has not loaded" is a different, actionable problem from "no PIN set"; *root daemon not
    reporting* means the module is not running.
 6. **Test it** — lock the phone, type the *Space PIN* → you land in Space 2. Lock again, type the
@@ -225,8 +226,9 @@ adb logcat -s SecondSpace                               # hook
 No Gradle, no network. You need a JDK with `javac` and Android SDK **build-tools** + `android.jar`.
 
 ```bash
-bash tools/build.sh            # -> dist/SecondSpace-v1.8.0.apk (signed + verified)
-python3 tools/zipmod.py        # -> dist/secondspace-v1.8.0.zip (flashable module)
+bash tools/build.sh            # -> dist/SecondSpace-v1.9.0.apk (signed + verified)
+python3 tools/zipmod.py        # -> dist/secondspace-v1.9.0.zip (flashable module)
+bash tools/release.sh          # -> dist/secondspace-v1.9.0-source.zip + dist/SHA256SUMS
 ```
 
 `tools/build.sh` finds the SDK in `ANDROID_SDK` / `ANDROID_HOME` / `tools/sdk`, and the JDK in
@@ -240,7 +242,16 @@ and occasional zip64 fields that KernelSU Next's minimal reader rejects with
 **Signing.** No signing key is in this repository, and none should ever be added: a committed keystore
 lets anyone sign an APK that Android accepts as an update to this one. `tools/build.sh` reads the
 keystore path and passwords from `hook/signing.properties` (git-ignored) or from `SS_KEYSTORE`,
-`SS_STOREPASS`, `SS_KEYPASS`, `SS_KEYALIAS`, and refuses to sign without them.
+`SS_STOREPASS`, `SS_KEYPASS`, `SS_KEYALIAS`, and refuses to sign without them. There is no default
+password: `SS_NEW_KEY=1` only generates a key when a password is supplied.
+
+**Third-party components.** Neither the repository nor the release archives redistribute Vector,
+LSPosed, Zygisk Next or any other binary. `tools/cache/` (where a Vector zip was downloaded for local
+testing) is git-ignored and excluded from the source archive, and the APK bundles none of them. The
+classes under `hook/api/` are compile-time stubs of the Xposed API (signatures only, no
+implementation) so `javac` can type-check the hook without the framework; they are not packaged, and
+the real API is injected at runtime by Vector. The Xposed API itself is licensed Apache-2.0 by its
+authors.
 
 Optional `make` shortcuts: `make apk`, `make zip`, `make check`, `make clean`.
 

@@ -17,23 +17,42 @@ ZIP=$(ls -1t "$ROOT"/dist/secondspace-v*.zip 2>/dev/null | head -1)
 [ -n "$APK" ] && [ -n "$ZIP" ] || { echo "build first: bash tools/build.sh && bash tools/package.sh" >&2; exit 1; }
 adb wait-for-device
 
+# Root shell: "su" on a normal device, empty when adb already runs as root.
+SU="${SS_SU-su}"
+as_root() {
+  if [ -n "$SU" ]; then
+    adb shell "$SU -c \"$1\""
+  else
+    adb shell "$1"
+  fi
+}
+
+# The space id is whatever the module recorded -- never a hardcoded 10.
+space_id() {
+  as_root "cat /data/adb/secondspace/space.id 2>/dev/null" 2>/dev/null | tr -cd '0-9'
+}
+
 echo "== 1. companion app =="
 adb install -r "$APK"
-echo "-- install into Space 2 (user 10)"
-adb shell 'pm install-existing --user 10 com.secondspace.hook' || \
-  echo "   (Space 2 not created yet - the module creates it at boot)"
+SID=$(space_id)
+if [ -n "$SID" ]; then
+  echo "-- install into Space 2 (user $SID)"
+  adb shell "pm install-existing --user $SID com.secondspace.hook" || \
+    echo "   (user $SID has no session for the app yet)"
+else
+  echo "-- no Space 2 user recorded yet; the module creates one at boot"
+fi
 
 echo "== 2. module zip onto storage =="
 adb push "$ZIP" /sdcard/Download/ >/dev/null
 adb shell "ls -l /sdcard/Download/$(basename "$ZIP")"
 
-S0=s; U0=u; SU=$S0$U0
-if adb shell "$SU -c id" 2>/dev/null | grep -q 'uid=0'; then
+if as_root id 2>/dev/null | grep -q 'uid=0'; then
   echo "== 3. shell has superuser: installing module from CLI =="
-  adb shell "$SU -c \"ksud module install /sdcard/Download/$(basename "$ZIP")\"" || \
-    adb shell "$SU -c \"magisk --install-module /sdcard/Download/$(basename "$ZIP")\""
-  adb shell "$SU -c 'sh /data/adb/modules/secondspace/bin/ssctl init'"
-  adb shell "$SU -c 'sh /data/adb/modules/secondspace/bin/ssctl status'"
+  as_root "ksud module install /sdcard/Download/$(basename "$ZIP")" || \
+    as_root "magisk --install-module /sdcard/Download/$(basename "$ZIP")"
+  as_root "sh /data/adb/modules/secondspace/bin/ssctl init"
+  as_root "sh /data/adb/modules/secondspace/bin/ssctl status"
 else
   echo "== 3. shell has NO superuser grant (this is fine) =="
   cat <<'EOF'
@@ -43,8 +62,9 @@ Install the module from the manager instead of adb:
                 -> Download/secondspace-v<version>.zip
                 -> reboot
 
-The module initialises Space 2 itself at boot (user 10 already exists) and
-starts the router daemon as root. No wipe, no bootloader unlock, no re-root.
+The module creates Space 2 itself at boot (the system assigns the id; the module
+records it) and starts the router daemon as root. No wipe, no bootloader unlock,
+no re-root.
 
 If you also want the ssctl CLI over adb: open KernelSU Next -> Superuser,
 approve "Shell" the next time it asks (it appears after a su request).
@@ -62,4 +82,5 @@ Remaining steps (all in the GUI):
 
 Check the hook afterwards:
   adb logcat -d | grep SecondSpace     # expect: keyguard ready user=0 hooked=N
+  su -c ssctl status                   # route=ready only with a live heartbeat
 EOF

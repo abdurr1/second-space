@@ -92,6 +92,9 @@ echo "[6/7] signing"
 # sign an APK Android accepts as an update). Keep it outside the tree, or in
 # hook/ -- that path is gitignored. Values come from hook/signing.properties or
 # from SS_KEYSTORE / SS_STOREPASS / SS_KEYPASS / SS_KEYALIAS.
+#
+# There is deliberately no default password: silently creating a key with a
+# well-known one would put a signing key in the release that anybody can use.
 SIGN_PROPS="$ROOT/hook/signing.properties"
 if [ -f "$SIGN_PROPS" ]; then
   # shellcheck disable=SC1090
@@ -104,14 +107,16 @@ KEYALIAS=${SS_KEYALIAS:-${alias:-secondspace}}
 
 if [ ! -f "$KEYSTORE" ]; then
   if [ "${SS_NEW_KEY:-0}" = "1" ]; then
+    [ -n "$STOREPASS" ] || {
+      echo "SS_NEW_KEY=1 needs SS_STOREPASS (and optionally SS_KEYPASS); there is no default password." >&2
+      exit 1
+    }
     echo "generating a NEW signing key at $KEYSTORE (installs will not be"
     echo "upgrades of an APK signed with a different key)"
     "$JDK/bin/keytool.exe" -genkeypair -keystore "$KEYSTORE" \
-      -storepass "${STOREPASS:-android}" -keypass "${KEYPASS:-android}" \
+      -storepass "$STOREPASS" -keypass "$KEYPASS" \
       -alias "$KEYALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
       -dname "CN=Second Space, O=SecondSpace"
-    STOREPASS=${STOREPASS:-android}
-    KEYPASS=${KEYPASS:-android}
   else
     cat >&2 <<EOF
 No signing key at $KEYSTORE.

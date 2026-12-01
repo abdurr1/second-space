@@ -3,6 +3,7 @@ package com.secondspace.hook;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.widget.Toast;
@@ -52,8 +53,17 @@ public class Hook implements IXposedHookLoadPackage {
     private static final int MAIN_USER = 0;
     /** No usable id. A guessed user number is never used to route a PIN. */
     private static final int UNKNOWN_USER = -1;
-    private static final String VERSION = "1.8.0";
+    private static final String VERSION = "1.9.0";
+    /**
+     * How often the heartbeat is refreshed while the keyguard is used. The
+     * daemon only counts a heartbeat that names this boot, this user and this
+     * hook version, so a file left over from an earlier boot, from the other
+     * user or from an older app is never mistaken for a loaded hook.
+     */
+    private static final long HEARTBEAT_REFRESH_MS = 60000L;
 
+    private static File dataDir;
+    private static volatile long lastHeartbeatMs;
     private static File cfgFile;
     private static File reqFile;
     private static File ackFile;
@@ -89,6 +99,7 @@ public class Hook implements IXposedHookLoadPackage {
         hookFile = new File(dir, "secondspace.hook");
         spaceIdFile = new File(dir, "secondspace.space");
         currentIdFile = new File(dir, "secondspace.current");
+        dataDir = dir;
         writeHeartbeat(dir);
 
         int hooked = 0;
@@ -117,6 +128,7 @@ public class Hook implements IXposedHookLoadPackage {
 
     private void onVerify(XC_MethodHook.MethodHookParam param) {
         try {
+            refreshHeartbeat();
             Config cfg;
             try {
                 cfg = Config.loadOrThrow(cfgFile);
@@ -354,18 +366,57 @@ public class Hook implements IXposedHookLoadPackage {
                 return;
             }
             File f = new File(dir, "secondspace.hook");
-            FileOutputStream fos = new FileOutputStream(f);
+            // Written to a temp name and renamed so a reader never sees half a
+            // heartbeat (which would look like a version/boot mismatch).
+            File tmp = new File(dir, "secondspace.hook.tmp");
+            String body = "version=" + VERSION + "\nuser=" + processUser
+                    + "\nboot=" + bootId() + "\nuptime=" + SystemClock.elapsedRealtime()
+                    + "\nat=" + System.currentTimeMillis() + "\n";
+            FileOutputStream fos = new FileOutputStream(tmp);
             try {
-                String body = "version=" + VERSION + "\nuser=" + processUser
-                        + "\nat=" + System.currentTimeMillis() + "\n";
                 fos.write(body.getBytes("UTF-8"));
                 fos.getFD().sync();
             } finally {
                 fos.close();
             }
+            if (!tmp.renameTo(f)) {
+                throw new IllegalStateException("rename to " + f + " failed");
+            }
             hookFile = f;
+            lastHeartbeatMs = System.currentTimeMillis();
         } catch (Throwable t) {
             log("hook heartbeat write failed: " + t);
+        }
+    }
+
+    /** Keep the heartbeat current without writing once per keystroke. */
+    private static void refreshHeartbeat() {
+        if (dataDir == null) {
+            return;
+        }
+        if (System.currentTimeMillis() - lastHeartbeatMs < HEARTBEAT_REFRESH_MS) {
+            return;
+        }
+        writeHeartbeat(dataDir);
+    }
+
+    /** The kernel's boot id: the same value the root daemon reads. */
+    private static String bootId() {
+        try {
+            java.io.FileInputStream in =
+                    new java.io.FileInputStream("/proc/sys/kernel/random/boot_id");
+            try {
+                byte[] buf = new byte[64];
+                int n = in.read(buf);
+                if (n <= 0) {
+                    return "";
+                }
+                return new String(buf, 0, n, "UTF-8").replace("-", "").trim();
+            } finally {
+                in.close();
+            }
+        } catch (Throwable t) {
+            return "";
         }
     }
 

@@ -29,6 +29,7 @@ tools/avd/
 dist/SecondSpace-v1.0.apk
 dist/secondspace-v1.6.zip
 dist/*-source.zip
+dist/SHA256SUMS
 dist/secondspace-v1.0.zip
 dist/secondspace-v1.1.zip
 dist/secondspace-v1.2.zip
@@ -40,3 +41,6 @@ dist/secondspace-v1.5.zip
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Uploaded review archives (not project files)
+*.7z
