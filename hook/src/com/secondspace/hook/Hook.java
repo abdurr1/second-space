@@ -369,9 +369,11 @@ public class Hook implements IXposedHookLoadPackage {
             // Written to a temp name and renamed so a reader never sees half a
             // heartbeat (which would look like a version/boot mismatch).
             File tmp = new File(dir, "secondspace.hook.tmp");
-            String body = "version=" + VERSION + "\nuser=" + processUser
-                    + "\nboot=" + bootId() + "\nuptime=" + SystemClock.elapsedRealtime()
-                    + "\nat=" + System.currentTimeMillis() + "\n";
+            String body = "version=" + VERSION + "\n"
+                    + "user=" + processUser + "\n"
+                    + "boot=" + bootId() + "\n"
+                    + "uptime=" + SystemClock.elapsedRealtime() + "\n"
+                    + "at=" + System.currentTimeMillis() + "\n";
             FileOutputStream fos = new FileOutputStream(tmp);
             try {
                 fos.write(body.getBytes("UTF-8"));

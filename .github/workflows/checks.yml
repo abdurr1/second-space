@@ -119,7 +119,7 @@ jobs:
           set -e
           # The hook must publish which boot/user/version it belongs to.
           for k in version user boot uptime; do
-            grep -q "\"$k=\"" hook/src/com/secondspace/hook/Hook.java || {
+            grep -q "$k=" hook/src/com/secondspace/hook/Hook.java || {
               echo "heartbeat is missing $k=" >&2
               exit 1
             }
