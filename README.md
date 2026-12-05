@@ -81,6 +81,23 @@ attempt never burns a failed-attempt on the main space, and never shows "wrong P
   config re-mirroring every 200 ms.
 - **Tiny footprint** — a ~21 KB APK, a shell daemon, no Gradle, no network at build time.
 
+## Companion app (redesigned)
+
+The companion APK (`dist/SecondSpace-v1.9.0-redesign.apk`) is a One UI-inspired app
+with dark/light themes and five screens: Home, Profiles, Security, Diagnostics, Settings.
+All status indicators reflect real daemon/state data.
+
+| Home (light) | Home (dark) | Security (dark) |
+| --- | --- | --- |
+| ![Home light](docs/assets/redesign-1.9.0/after-home-light.png) | ![Home dark](docs/assets/redesign-1.9.0/after-home-dark.png) | ![Security dark](docs/assets/redesign-1.9.0/after-security-dark.png) |
+
+| Profiles | Diagnostics | Settings |
+| --- | --- | --- |
+| ![Profiles](docs/assets/redesign-1.9.0/after-profiles-light.png) | ![Diagnostics](docs/assets/redesign-1.9.0/after-diagnostics-dark.png) | ![Settings](docs/assets/redesign-1.9.0/after-settings-dark.png) |
+
+More: `after-home-no-daemon.png`, `after-security-light.png`, `after-security-validation.png`,
+`after-diagnostics-light.png`, `after-settings-light.png`, `before-home.png`.
+
 ## How it works
 
 ```
