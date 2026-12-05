@@ -8,13 +8,13 @@
   ![Android](https://img.shields.io/badge/Android-16%20%C2%B7%20One%20UI%208-3DDC84?logo=android&logoColor=white)
   ![Hook](https://img.shields.io/badge/hook-Vector%20%2F%20LSPosed-6E4AFF)
   ![Root](https://img.shields.io/badge/root-KernelSU%20Next-4B9CD3)
-  ![Status](https://img.shields.io/badge/status-working%20on%20SM--S901B-success)
+  ![Status](https://img.shields.io/badge/status-working%20on%20S21%20Ultra-success)
   ![Release](https://img.shields.io/github/v/release/abdurr1/second-space?label=latest%20release)
   ![Downloads](https://img.shields.io/github/downloads/abdurr1/second-space/total?label=downloads)
   ![License](https://img.shields.io/badge/license-MIT-blue)
   ![PRs](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
-  <sub>Verified end-to-end on a Galaxy S22 (SM-S901B) whose device identity is spoofed to a Galaxy S21 Ultra (SM-G998B) under the UN1CA ROM, Android 16, One UI 8 — both directions.</sub>
+  <sub>Verified end-to-end on a Galaxy S21 Ultra (SM-G998B) whose device identity is spoofed to a Galaxy S22 (SM-S901B build) under the UN1CA ROM, Android 16, One UI 8 — both directions.</sub>
 </div>
 
 ---
@@ -118,7 +118,7 @@ Full details, file formats, SELinux quirks and the failed approaches are in
 
 | Requirement | Notes |
 | --- | --- |
-| Samsung device on One UI | Developed and verified on **SM-S901B (Galaxy S22), Android 16, One UI 8 (`BP2A.250605.031.A3.S901BXXSNGZD7`)**. The test unit's device identity is spoofed to a Galaxy S21 Ultra (`SM-G998B`) under the UN1CA ROM, so the build/fingerprint reported to apps is the S21 Ultra one while the hardware is the S22. Other One UI versions may work — the hook tries a list of keyguard classes and uses whichever exists. |
+| Samsung device on One UI | Developed and verified on a **Galaxy S21 Ultra (`SM-G998B`), Android 16, One UI 8**. The test unit's device identity is spoofed to a Galaxy S22 under the UN1CA ROM, so the build/fingerprint reported to apps is the S22 one (`BP2A.250605.031.A3.S901BXXSNGZD7`) while the hardware is the S21 Ultra. Other One UI versions may work — the hook tries a list of keyguard classes and uses whichever exists. |
 | Root | KernelSU Next v3.3.0 used here; Magisk should work for the module part. Root must be usable by modules/zygote, not just by an app. |
 | Zygisk | Zygisk Next (or built-in Zygisk). |
 | Xposed | **Vector** (LSPosed fork) v2.2+. Scope: `com.android.systemui`. |
@@ -361,8 +361,8 @@ returning via the app, reboot boot guard, space re-creation after a wipe (with a
 
 | Device | One UI | Status |
 | --- | --- | --- |
-| Galaxy S22 `SM-S901B` (device identity spoofed to S21 Ultra / UN1CA ROM) | 8 | **Tested** (Android 16, KernelSU Next, Zygisk Next, Vector 2.2) |
-| Galaxy S22 Ultra | 8 | Untested |
+| Galaxy S21 Ultra `SM-G998B` (device identity spoofed to Galaxy S22 / UN1CA ROM) | 8 | **Tested** (Android 16, KernelSU Next, Zygisk Next, Vector 2.2) |
+| Galaxy S22 / S22 Ultra | 8 | Untested |
 | Galaxy S23 / S24 / S25 | 8 | Untested |
 
 Untested rows are testing targets, not compatibility claims. A report with your device, build and
